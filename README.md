@@ -25,6 +25,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Account system with login, signup, logout, profile, inventory, friends, groups, messages, economy, and game discovery API support
 - Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
+- WebDecoy browser bot detection on the website when `WEBDECOY_PROPERTY_ID` and `WEBDECOY_SCANNER_ID` are set
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -408,6 +409,18 @@ volume. Check update logs with `journalctl -u klyro-update.service`.
 For optional device identifier reports, provide `DEVICE_ID_HMAC_SECRET` in the
 deployment environment (never commit it). The client only submits those reports
 when explicitly opted in and the API URL uses HTTPS.
+
+For WebDecoy browser bot detection, create a free account at
+<https://app.webdecoy.com/>, open Detection Scripts, and copy the generated
+snippet. Set `WEBDECOY_PROPERTY_ID` to the `data-aid` property UUID and
+`WEBDECOY_SCANNER_ID` to the `data-sid` detection script UUID, and set the site
+address in the WebDecoy dashboard. The server then adds
+`<script async src="https://cdn.webdecoy.com/bot-detection/v1/bot-detection.min.js">`
+with both IDs just before `</head>` on `/` and `/compare`, and allows the script,
+its report endpoints, and its browser workers in the Content-Security-Policy.
+WebDecoy receives browser fingerprints and behavior data for bot detection; add
+this collection to your privacy notice. Without both valid UUIDs the tag is not
+added.
 
 ## Contributing and Community
 

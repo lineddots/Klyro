@@ -413,16 +413,71 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
     return page;
 }
 
-void SendHtmlPage(const std::string& page, httplib::Response& response)
+bool ValidWebDecoyId(const std::string& value)
+{
+    if (value.size() != 36)
+        return false;
+    for (size_t index = 0; index < value.size(); ++index)
+    {
+        const char character = value[index];
+        if (index == 8 || index == 13 || index == 18 || index == 23)
+        {
+            if (character != '-')
+                return false;
+        }
+        else if (!std::isxdigit(static_cast<unsigned char>(character)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string WebDecoyScriptTag(const std::string& propertyId, const std::string& scannerId)
+{
+    if (propertyId.empty() && scannerId.empty())
+        return {};
+    if (!ValidWebDecoyId(propertyId) || !ValidWebDecoyId(scannerId))
+    {
+        std::cerr << "WEBDECOY_PROPERTY_ID and WEBDECOY_SCANNER_ID must both be UUIDs copied "
+                     "from the WebDecoy detection script snippet; bot detection is off\n";
+        return {};
+    }
+    return "  <script async src=\"https://cdn.webdecoy.com/bot-detection/v1/bot-detection.min.js\""
+           " data-aid=\"" + propertyId + "\" data-sid=\"" + scannerId + "\"></script>\n";
+}
+
+std::string InsertWebDecoyTag(std::string page, const std::string& tag)
+{
+    if (tag.empty())
+        return page;
+    const size_t headEnd = page.find("</head>");
+    if (headEnd == std::string::npos)
+        return page;
+    page.insert(headEnd, tag);
+    return page;
+}
+
+void SendHtmlPage(const std::string& page, httplib::Response& response, bool webDecoyEnabled)
 {
     response.set_header("Cache-Control", "no-cache");
     response.set_header("X-Content-Type-Options", "nosniff");
     response.set_header("Referrer-Policy", "strict-origin-when-cross-origin");
-    response.set_header("Content-Security-Policy",
-                        "default-src 'self'; img-src 'self' https: data:; "
-                        "style-src 'self' 'unsafe-inline'; "
-                        "script-src 'self' 'unsafe-inline'; connect-src 'self'; "
-                        "base-uri 'none'; frame-ancestors 'none'");
+    std::string contentSecurityPolicy =
+        "default-src 'self'; img-src 'self' https: data:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'";
+    if (webDecoyEnabled)
+        contentSecurityPolicy += " https://cdn.webdecoy.com";
+    contentSecurityPolicy += "; connect-src 'self'";
+    if (webDecoyEnabled)
+        // blob: runs the script's identity worker; chrome: lets its Playwright
+        // Firefox probe run.
+        contentSecurityPolicy +=
+            " https://ingest.webdecoy.com https://api.webdecoy.com; "
+            "worker-src 'self' blob: chrome:";
+    contentSecurityPolicy += "; base-uri 'none'; frame-ancestors 'none'";
+    response.set_header("Content-Security-Policy", contentSecurityPolicy);
     response.set_content(page, "text/html; charset=utf-8");
 }
 
@@ -430,6 +485,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
+                   bool webDecoyEnabled,
                    const httplib::Request& request, httplib::Response& response)
 {
     const std::string& path = request.path;
@@ -448,12 +504,12 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
     }
     if (method == "GET" && path == "/")
     {
-        SendHtmlPage(landingPage, response);
+        SendHtmlPage(landingPage, response, webDecoyEnabled);
         return;
     }
     if (method == "GET" && path == "/compare")
     {
-        SendHtmlPage(comparisonPage, response);
+        SendHtmlPage(comparisonPage, response, webDecoyEnabled);
         return;
     }
     if (method == "GET" && path == "/api/v1")
@@ -2303,11 +2359,17 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& assetDirectory,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
-                 const std::string& deviceIdHmacSecret)
+                 const std::string& deviceIdHmacSecret,
+                 const std::string& webDecoyPropertyId,
+                 const std::string& webDecoyScannerId)
 {
     std::filesystem::create_directories(assetDirectory);
-    const std::string landingPage = LoadWebPage(webDirectory, "index.html");
-    const std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
+    std::string landingPage = LoadWebPage(webDirectory, "index.html");
+    std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
+    const std::string webDecoyTag = WebDecoyScriptTag(webDecoyPropertyId, webDecoyScannerId);
+    landingPage = InsertWebDecoyTag(landingPage, webDecoyTag);
+    comparisonPage = InsertWebDecoyTag(comparisonPage, webDecoyTag);
+    const bool webDecoyEnabled = !webDecoyTag.empty();
 
     Database database(databasePath);
     database.Migrate(migrationDirectory);
@@ -2327,7 +2389,7 @@ int RunApiServer(const std::string& host, int port,
         try
         {
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          publicBaseUrl, deviceIdHmacSecret,
+                          publicBaseUrl, deviceIdHmacSecret, webDecoyEnabled,
                           request, response);
         }
         catch (const std::exception& exception)

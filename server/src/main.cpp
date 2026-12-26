@@ -37,6 +37,8 @@ int main(int argc, char** argv)
         std::string publicBaseUrl = Environment(
             "PUBLIC_BASE_URL", "https://klyro-production-10d25636.up.railway.app");
         const std::string deviceSecret = Environment("DEVICE_ID_HMAC_SECRET", "");
+        const std::string webDecoyPropertyId = Environment("WEBDECOY_PROPERTY_ID", "");
+        const std::string webDecoyScannerId = Environment("WEBDECOY_SCANNER_ID", "");
 
         for (int index = 1; index < argc; ++index)
         {
@@ -70,7 +72,8 @@ int main(int argc, char** argv)
         }
 
         return RunApiServer(host, port, database, migrations, assets, web,
-                            publicBaseUrl, deviceSecret);
+                            publicBaseUrl, deviceSecret, webDecoyPropertyId,
+                            webDecoyScannerId);
     }
     catch (const std::exception& exception)
     {

@@ -9,6 +9,8 @@ services:
       KLYRO_ASSETS: /data/assets
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
       DEVICE_ID_HMAC_SECRET: ${DEVICE_ID_HMAC_SECRET:-}
+      WEBDECOY_PROPERTY_ID: ${WEBDECOY_PROPERTY_ID:-}
+      WEBDECOY_SCANNER_ID: ${WEBDECOY_SCANNER_ID:-}
     ports:
       - "${KLYRO_PORT:-8080}:8080"
     volumes:
