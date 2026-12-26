@@ -6,13 +6,16 @@
  * the score reaches 20. Phase 2 runs behavioral and fingerprint checks after
  * 5 seconds or when the page is left and reports when the score reaches 10.
  * Both phases update one record per session and page on the Klyro server.
- * A small install heartbeat is sent once per browser session.
+ * A small install heartbeat is sent once per browser session. When the initial
+ * checks stay below the threshold, the script asks the site for a short-lived
+ * first-party edge clearance cookie.
  */
 (function () {
   'use strict';
 
   var DETECT_ENDPOINT = '/api/v1/bot/detect';
   var HEARTBEAT_ENDPOINT = '/api/v1/bot/heartbeat';
+  var CLEARANCE_ENDPOINT = '/api/v1/edge/clearance';
   var SESSION_KEY = 'klyro_bot_session';
   var HEARTBEAT_KEY = 'klyro_bot_heartbeat';
   var INITIAL_THRESHOLD = 20;
@@ -89,6 +92,7 @@
   var behaviorFlags = {};
   var phase1Sent = false;
   var phase2Sent = false;
+  var clearanceRequested = false;
   var behavioralRunning = false;
   var signals = {
     userAgent: '',
@@ -248,6 +252,21 @@
       flags: flags,
       signals: signals
     });
+  }
+
+  function requestClearance(flags) {
+    if (clearanceRequested) return;
+    clearanceRequested = true;
+    try {
+      if (typeof window.fetch !== 'function') return;
+      window.fetch(CLEARANCE_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionId, flags: flags }),
+        credentials: 'same-origin',
+        keepalive: true
+      })['catch'](function () {});
+    } catch (e) {}
   }
 
   // ---- Immediate checks (phase 1) -------------------------------------------
@@ -963,9 +982,12 @@
     checkPermissions(function () {
       try {
         var flags = flagList(immediateFlags);
-        if (!phase1Sent && scoreFlags(flags) >= INITIAL_THRESHOLD) {
+        var score = scoreFlags(flags);
+        if (!phase1Sent && score >= INITIAL_THRESHOLD) {
           phase1Sent = true;
           sendDetection('initial', flags);
+        } else if (score < INITIAL_THRESHOLD) {
+          requestClearance(flags);
         }
       } catch (e) {}
     });

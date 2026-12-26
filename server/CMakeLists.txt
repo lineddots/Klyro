@@ -16,6 +16,7 @@ add_executable(klyro-backend
     src/main.cpp
     src/ApiServer.cpp
     src/Database.cpp
+    src/EdgeSensor.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
 target_link_libraries(klyro-backend

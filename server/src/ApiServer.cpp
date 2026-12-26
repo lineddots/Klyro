@@ -1,6 +1,7 @@
 #include "ApiServer.h"
 
 #include "Database.h"
+#include "EdgeSensor.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -548,6 +550,52 @@ void SendHtmlPage(const std::string& page, httplib::Response& response)
     response.set_content(page, "text/html; charset=utf-8");
 }
 
+std::string TrimTrailingSlash(std::string value)
+{
+    while (!value.empty() && value.back() == '/')
+        value.pop_back();
+    return value;
+}
+
+std::string XmlEscape(const std::string& value)
+{
+    std::string out;
+    out.reserve(value.size());
+    for (char ch : value)
+    {
+        switch (ch)
+        {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::string TrimLowerText(const std::string& value)
+{
+    size_t start = 0;
+    size_t end = value.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(value[start])))
+        ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])))
+        --end;
+    std::string out = value.substr(start, end - start);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return out;
+}
+
+std::string EdgeIpHash(const std::string& secret, const std::string& ip)
+{
+    return secret.empty() ? Sha256("klyro-edge-ip:" + ip)
+                          : HmacSha256(secret, "edge-ip:" + ip);
+}
+
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
@@ -586,6 +634,30 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
         return;
     }
+    if (method == "GET" && path == "/robots.txt")
+    {
+        const std::string base = TrimTrailingSlash(publicBaseUrl);
+        std::string body = "User-agent: *\nAllow: /\nDisallow: /api/\n";
+        if (!base.empty())
+            body += "\nSitemap: " + base + "/sitemap.xml\n";
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, "text/plain; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && path == "/sitemap.xml")
+    {
+        const std::string base = XmlEscape(TrimTrailingSlash(publicBaseUrl));
+        std::string body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        body += "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
+        body += "  <url><loc>" + base + "/</loc></url>\n";
+        body += "  <url><loc>" + base + "/compare</loc></url>\n";
+        body += "</urlset>\n";
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, "application/xml; charset=utf-8");
+        return;
+    }
     if (method == "GET" && path == "/api/v1")
     {
         Success(response, {
@@ -613,6 +685,10 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                {"detections", "/api/v1/admin/bot/detections"},
                                {"heartbeats", "/api/v1/admin/bot/heartbeats"},
                                {"summary", "/api/v1/admin/bot/summary"}}},
+            {"edgeSensor", {{"clearance", "/api/v1/edge/clearance"},
+                             {"config", "/api/v1/admin/edge/config"},
+                             {"requests", "/api/v1/admin/edge/requests"},
+                             {"summary", "/api/v1/admin/edge/summary"}}},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -2357,6 +2433,60 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "POST" && path == "/api/v1/edge/clearance")
+    {
+        if (!RateLimit(db, "edge-clearance:" + ClientAddress(request), 60, 3600))
+        {
+            Error(response, 429, "Too many clearance requests");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())) ||
+            !body.contains("flags") || !body["flags"].is_array() || body["flags"].size() > 64)
+        {
+            Error(response, 400, "Invalid clearance request");
+            return;
+        }
+        std::vector<std::string> flags;
+        for (const Json& flag : body["flags"])
+        {
+            if (!flag.is_string() || BotFlagWeight(flag.get<std::string>()) == 0)
+            {
+                Error(response, 400, "Invalid clearance request");
+                return;
+            }
+            flags.push_back(flag.get<std::string>());
+        }
+        const std::string userAgent = request.get_header_value("User-Agent");
+        const std::string fetchSite = TrimLowerText(request.get_header_value("Sec-Fetch-Site"));
+        const std::string fetchMode = TrimLowerText(request.get_header_value("Sec-Fetch-Mode"));
+        if (BotDetectionScore(flags) >= 20 || !EdgeSensor::BrowserLikeUserAgent(userAgent) ||
+            fetchSite != "same-origin" ||
+            (fetchMode != "cors" && fetchMode != "same-origin"))
+        {
+            Error(response, 403, "Browser verification failed");
+            return;
+        }
+        const std::string token = RandomHex(32);
+        const std::string now = Now();
+        const std::string expiresAt = AfterSeconds(86400);
+        db.Execute("DELETE FROM edge_clearances WHERE expires_at <= ?", now);
+        db.Execute("INSERT INTO edge_clearances(token_hash, session_id, user_agent_hash, "
+                   "expires_at, created_at) VALUES(?, ?, ?, ?, ?)",
+                   Sha256(token), body["sessionId"].get<std::string>(),
+                   Sha256(userAgent), expiresAt, now);
+        std::string cookie = std::string(EdgeSensor::ClearanceCookieName) + "=" + token +
+                             "; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax";
+        std::string proto = request.get_header_value("X-Forwarded-Proto");
+        std::transform(proto.begin(), proto.end(), proto.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (publicBaseUrl.rfind("https://", 0) == 0 || proto.rfind("https", 0) == 0)
+            cookie += "; Secure";
+        response.set_header("Set-Cookie", cookie);
+        Success(response, {{"cleared", true}, {"expiresAt", expiresAt}});
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/crash-reports")
     {
         if (!RateLimit(db, "crash:" + ClientAddress(request), 10, 3600))
@@ -2526,6 +2656,140 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "GET" && path == "/api/v1/admin/edge/config")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        Success(response, EdgeSensor::ConfigJson(EdgeSensor::LoadConfig(db)));
+        return;
+    }
+
+    if (method == "PUT" && path == "/api/v1/admin/edge/config")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json body = ReadBody(request);
+        EdgeSensor::Config updated;
+        std::string error;
+        if (!EdgeSensor::ApplyConfigUpdate(db, body, updated, error))
+        {
+            Error(response, 400, error.empty() ? "Invalid edge sensor config" : error);
+            return;
+        }
+        Audit(db, auth.id, "update_edge_sensor_config", "edge_config", 1);
+        Success(response, EdgeSensor::ConfigJson(updated));
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/edge/requests")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json requests = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, ip_hash, method, page_path, user_agent, agent, flags, score, "
+                 "verdict, rdns_host, action, mode, created_at, updated_at FROM edge_requests "
+                 "ORDER BY id DESC LIMIT ?", limit))
+        {
+            Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
+            requests.push_back({
+                {"id", row["id"]},
+                {"ipHash", row["ip_hash"]},
+                {"method", row["method"]},
+                {"path", row["page_path"]},
+                {"userAgent", row["user_agent"]},
+                {"agent", row["agent"]},
+                {"flags", flags.is_array() ? flags : Json::array()},
+                {"score", row["score"]},
+                {"verdict", row["verdict"]},
+                {"rdnsHost", row["rdns_host"]},
+                {"action", row["action"]},
+                {"mode", row["mode"]},
+                {"createdAt", row["created_at"]},
+                {"updatedAt", row["updated_at"]},
+            });
+        }
+        Success(response, {{"requests", requests}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/edge/summary")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const EdgeSensor::Config config = EdgeSensor::LoadConfig(db);
+        const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM edge_requests");
+        const std::string lastSeen = last.is_object() && last.contains("last_seen") &&
+                last["last_seen"].is_string()
+            ? last["last_seen"].get<std::string>() : std::string();
+        const auto countSince = [&](const std::string& sql, const std::string& since)
+        {
+            const Json row = db.One(sql, since);
+            return row.is_object() ? row.value("count", 0LL) : 0LL;
+        };
+        const std::string dayAgo = AfterSeconds(-86400);
+        const std::string weekAgo = AfterSeconds(-604800);
+        const long long requests24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ?", dayAgo);
+        const long long requests7d = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ?", weekAgo);
+        const Json totalRow = db.One("SELECT COUNT(*) AS count FROM edge_requests");
+        const long long requestsTotal = totalRow.is_object()
+            ? totalRow.value("count", 0LL) : 0LL;
+        const long long impersonations24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE verdict = 'agent_impersonation' AND created_at >= ?", dayAgo);
+        const long long verifiedCrawlers24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE verdict = 'verified_crawler' AND created_at >= ?", dayAgo);
+        const long long scriptedClients24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE flags LIKE '%\"scripted_http_client\"%' AND created_at >= ?", dayAgo);
+        const long long blocked24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE action = 'blocked' AND created_at >= ?", dayAgo);
+        const long long wouldBlock24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE action = 'would_block' AND created_at >= ?", dayAgo);
+        const long long activeClearances = countSince(
+            "SELECT COUNT(*) AS count FROM edge_clearances WHERE expires_at > ?", Now());
+        Json agents = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT agent, COUNT(*) AS requests FROM edge_requests "
+                 "WHERE agent != '' AND created_at >= ? GROUP BY agent "
+                 "ORDER BY requests DESC, agent LIMIT 10", weekAgo))
+            agents.push_back({{"agent", row["agent"]}, {"requests", row["requests"]}});
+        Success(response, {{"enabled", config.enabled},
+                           {"mode", config.mode},
+                           {"sampleRate", config.sampleRate},
+                           {"lastRequestAt", lastSeen},
+                           {"requests24h", requests24h},
+                           {"requests7d", requests7d},
+                           {"requestsTotal", requestsTotal},
+                           {"impersonations24h", impersonations24h},
+                           {"verifiedCrawlers24h", verifiedCrawlers24h},
+                           {"scriptedClients24h", scriptedClients24h},
+                           {"blocked24h", blocked24h},
+                           {"wouldBlock24h", wouldBlock24h},
+                           {"activeClearances", activeClearances},
+                           {"agents", agents}});
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/reports")
     {
         AuthUser auth;
@@ -2652,11 +2916,20 @@ int RunApiServer(const std::string& host, int port,
     });
 
     std::mutex databaseMutex;
+    std::atomic<bool> edgeWorkerStop{false};
+    std::thread edgeWorker([&]
+    {
+        EdgeSensor::RunVerificationWorker(database, databaseMutex, edgeWorkerStop);
+    });
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
         try
         {
+            if (EdgeSensor::Observe(database, request, response,
+                                    EdgeIpHash(deviceIdHmacSecret, ClientAddress(request)),
+                                    publicBaseUrl))
+                return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
                           botDetectionScript, publicBaseUrl, deviceIdHmacSecret,
                           request, response);
@@ -2678,7 +2951,11 @@ int RunApiServer(const std::string& host, int port,
     server.new_task_queue = [] { return new httplib::ThreadPool(8); };
 
     std::cout << "Klyro C++ API listening on " << host << ':' << port << '\n';
-    if (!server.listen(host.c_str(), port))
+    const bool listening = server.listen(host.c_str(), port);
+    edgeWorkerStop.store(true);
+    if (edgeWorker.joinable())
+        edgeWorker.join();
+    if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';
         return 1;

@@ -26,6 +26,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
+- Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -211,7 +212,7 @@ release branch with pull requests and the validation check.
 
 | Area | Methods |
 |---|---|
-| Health/docs | `GET /health`, `GET /api/v1` |
+| Health/docs | `GET /health`, `GET /api/v1`, `GET /robots.txt`, `GET /sitemap.xml` |
 | Authentication | `POST /api/v1/auth/signup`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all`, `POST /api/v1/auth/change-password` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
 | Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/leave` |
@@ -224,6 +225,7 @@ release branch with pull requests and the validation check.
 | Game passes | `GET/POST /api/v1/games/:id/passes`, `POST /api/v1/game-passes/:id/purchase` |
 | Crash reports | `POST /api/v1/crash-reports`, `GET /api/v1/admin/crash-reports` |
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
+| Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |
@@ -423,6 +425,32 @@ sends a browser fingerprint, mouse, click, and scroll pattern summaries, a
 keystroke count with no keys or text, and hidden honeypot field values. Bot
 data stays in the Klyro database, and admins read it through the
 `/api/v1/admin/bot/*` endpoints. Add this collection to your privacy notice.
+
+The edge sensor runs inside the backend before normal routing on every website
+request, except `/api/*`, `/health`, and the excluded static prefixes. It flags
+crawler and AI crawler user agents, `/robots.txt` and sitemap requests, known
+scripted HTTP clients, empty user agents, headless user agents, Chrome-family
+requests without `Sec-CH-UA`, and browser user agents with a missing or wildcard
+`Accept` header. Unknown tokens are dropped and weak flags count only with a
+strong flag. Only flagged requests are recorded, plus every decision on a
+protected path. Claimed crawlers get a forward-confirmed reverse DNS check in a
+background worker; the result is `verified_crawler`, `agent_impersonation`, or
+`unverified_crawler`. The raw IP address stays only in the pending verification
+queue and is deleted after the check; request rows store a keyed IP hash, the
+method, path, truncated user agent, agent name, flags, score, verdict, and
+action. Admins tune `enabled`, `mode`, `sampleRate`, `protectedPaths`,
+`excludedPrefixes`, and `disabledFlags` with `PUT /api/v1/admin/edge/config`.
+The config is cached for 60 seconds and an admin update refreshes it at once.
+The default mode is Monitor with no protected paths, so monitoring never changes
+a response. In Enforce, a protected path needs a valid clearance cookie or a
+recent verified-crawler result for the same IP hash and agent. The website
+script asks `POST /api/v1/edge/clearance` for a 24-hour HttpOnly
+`klyro_edge_clearance` cookie when its initial checks stay below the report
+threshold; that endpoint refuses bots with a score of 20 or more, non-browser
+user agents, and requests without same-origin `Sec-Fetch-Site` and
+`Sec-Fetch-Mode` fetch metadata headers. Bot detection and edge sensor data stay in the Klyro
+database, and admins read edge data through the `/api/v1/admin/edge/*`
+endpoints. Add this collection to your privacy notice.
 
 ## Contributing and Community
 
