@@ -5,6 +5,7 @@
 #include "Database.h"
 #include "Decoys.h"
 #include "EdgeSensor.h"
+#include "ResponseActions.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -744,6 +745,15 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                  {"handshakes", "/api/v1/admin/verified-agents/handshakes"},
                                  {"detections", "/api/v1/admin/verified-agents/detections"},
                                  {"keys", "/api/v1/admin/verified-agents/keys"}}},
+            {"enforcement", {{"overview", "/api/v1/admin/enforcement"},
+                             {"mode", "/api/v1/admin/enforcement/mode"},
+                             {"policy", "/api/v1/admin/enforcement/policy"},
+                             {"setup", "/api/v1/admin/enforcement/setup"},
+                             {"history", "/api/v1/admin/enforcement/history"}}},
+            {"responseActions", {{"list", "/api/v1/admin/response-actions"},
+                                  {"runs", "/api/v1/admin/response-actions/runs"}}},
+            {"wafIntegrations", "/api/v1/admin/waf-integrations"},
+            {"actors", "/api/v1/admin/actors"},
             {"decoys", {{"list", "/api/v1/admin/decoys"},
                         {"create", "/api/v1/admin/decoys"},
                         {"detections", "/api/v1/admin/decoy-detections"},
@@ -2877,6 +2887,321 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (path.rfind("/api/v1/admin/response-actions", 0) == 0 ||
+        path.rfind("/api/v1/admin/enforcement", 0) == 0 ||
+        path.rfind("/api/v1/admin/waf-integrations", 0) == 0 ||
+        path.rfind("/api/v1/admin/waf-blocks", 0) == 0 ||
+        path == "/api/v1/admin/actors" ||
+        path.rfind("/api/v1/admin/actors/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const auto send = [&](const ResponseActions::ApiResult& result)
+        {
+            Respond(response, result.status, result.body);
+        };
+        if (method == "GET" && path == "/api/v1/admin/enforcement")
+        {
+            send(ResponseActions::Overview(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/mode")
+        {
+            send(ResponseActions::GetMode(db));
+            return;
+        }
+        if ((method == "PUT" || method == "POST" || method == "PATCH") &&
+            path == "/api/v1/admin/enforcement/mode")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetMode(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_mode", "enforcement_state", 1,
+                      result.body.value("mode", std::string()));
+            send(result);
+            return;
+        }
+        if (method == "PUT" && path == "/api/v1/admin/enforcement/plan")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetPlan(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_plan", "enforcement_state", 1,
+                      result.body.value("plan", std::string()));
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/setup")
+        {
+            send(ResponseActions::Setup(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/policy")
+        {
+            send(ResponseActions::Policy(db));
+            return;
+        }
+        if ((method == "PUT" || method == "POST") &&
+            path == "/api/v1/admin/enforcement/policy/allowlist")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetAllowlist(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_allowlist", "edge_config", 1, "");
+            send(result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/enforcement/routes")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateRoute(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_enforcement_route", "enforcement_route",
+                      result.body.value("id", 0LL),
+                      result.body.value("pattern", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto routeId = PathId(path, R"(/api/v1/admin/enforcement/routes/([0-9]+))");
+            routeId && (method == "PUT" || method == "PATCH" || method == "DELETE"))
+        {
+            ResponseActions::ApiResult result;
+            if (method == "DELETE")
+                result = ResponseActions::DeleteRoute(db, *routeId, auth.id);
+            else
+                result = ResponseActions::UpdateRoute(db, *routeId, ReadBody(request), auth.id);
+            if (result.status == 200 || result.status == 201)
+                Audit(db, auth.id, method == "DELETE" ? "delete_enforcement_route"
+                                                       : "update_enforcement_route",
+                      "enforcement_route", *routeId, "");
+            send(result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/enforcement/machine-tokens")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateMachineToken(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_machine_token", "machine_token",
+                      result.body.value("id", 0LL),
+                      result.body.value("prefix", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto tokenId = PathId(path, R"(/api/v1/admin/enforcement/machine-tokens/([0-9]+))");
+            tokenId && method == "DELETE")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::RevokeMachineToken(db, *tokenId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "revoke_machine_token", "machine_token", *tokenId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/history")
+        {
+            const std::string kind = request.has_param("kind")
+                ? request.get_param_value("kind") : std::string();
+            const std::string period = request.has_param("period")
+                ? request.get_param_value("period") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 100;
+            send(ResponseActions::History(db, kind, period, limit));
+            return;
+        }
+        if (const auto auditId = PathId(path, R"(/api/v1/admin/enforcement/history/([0-9]+)/restore)");
+            auditId && method == "POST")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::Restore(db, *auditId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "restore_enforcement_policy", "enforcement_audit",
+                      *auditId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/response-actions")
+        {
+            send(ResponseActions::ListActions(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/response-actions/runs")
+        {
+            const std::string outcome = request.has_param("outcome")
+                ? request.get_param_value("outcome") : std::string();
+            const std::string trigger = request.has_param("trigger")
+                ? request.get_param_value("trigger") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 50;
+            send(ResponseActions::ListRuns(db, outcome, trigger, limit));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/response-actions")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateAction(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_response_action", "response_action",
+                      result.body.value("id", 0LL),
+                      result.body.value("name", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto actionId = PathId(path, R"(/api/v1/admin/response-actions/([0-9]+))");
+            actionId)
+        {
+            ResponseActions::ApiResult result;
+            if (method == "GET")
+                result = ResponseActions::GetAction(db, *actionId);
+            else if (method == "PUT" || method == "PATCH")
+                result = ResponseActions::UpdateAction(db, *actionId, ReadBody(request), auth.id);
+            else if (method == "DELETE")
+                result = ResponseActions::DeleteAction(db, *actionId, auth.id);
+            else
+            {
+                Error(response, 405, "Method not allowed");
+                return;
+            }
+            if (result.status == 200 || result.status == 201)
+                Audit(db, auth.id,
+                      method == "DELETE" ? "delete_response_action"
+                      : method == "GET" ? "read_response_action" : "update_response_action",
+                      "response_action", *actionId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/waf-integrations")
+        {
+            send(ResponseActions::ListIntegrations(db));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/waf-integrations")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateIntegration(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_waf_integration", "waf_integration",
+                      result.body.value("id", 0LL),
+                      result.body.value("name", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/waf-integrations/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/waf-integrations/").size());
+            const size_t slash = rest.find('/');
+            const std::string idText = slash == std::string::npos ? rest : rest.substr(0, slash);
+            const std::string tail = slash == std::string::npos ? std::string() : rest.substr(slash);
+            std::int64_t integrationId = 0;
+            if (Decoys::ParseId(idText, integrationId))
+            {
+                if (tail.empty() && (method == "PUT" || method == "PATCH"))
+                {
+                    const ResponseActions::ApiResult result = ResponseActions::UpdateIntegration(
+                        db, integrationId, ReadBody(request), auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "update_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail.empty() && method == "DELETE")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::DeleteIntegration(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "delete_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/test" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::TestIntegration(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "test_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/zone-check" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::ZoneCheck(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "zone_check_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/blocks" && method == "GET")
+                {
+                    send(ResponseActions::ListBlocks(db, integrationId));
+                    return;
+                }
+                if (tail == "/blocks" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result = ResponseActions::BlockAddress(
+                        db, integrationId, ReadBody(request), auth.id);
+                    if (result.status == 201)
+                        Audit(db, auth.id, "block_waf_address", "waf_ip_block",
+                              result.body.value("id", 0LL),
+                              result.body.value("address", std::string()));
+                    send(result);
+                    return;
+                }
+            }
+            Error(response, 404, "Not found");
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/waf-blocks")
+        {
+            send(ResponseActions::ListBlocks(db, 0));
+            return;
+        }
+        if (const auto blockId = PathId(path, R"(/api/v1/admin/waf-blocks/([0-9]+))");
+            blockId && method == "DELETE")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::DeleteBlock(db, *blockId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "delete_waf_block", "waf_ip_block", *blockId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/actors")
+        {
+            const std::string slice = request.has_param("slice")
+                ? request.get_param_value("slice") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 100;
+            send(ResponseActions::ListActors(db, slice, limit));
+            return;
+        }
+        if (method == "GET" && path.rfind("/api/v1/admin/actors/", 0) == 0)
+        {
+            const std::string actorId =
+                path.substr(std::string("/api/v1/admin/actors/").size());
+            if (actorId.empty() || actorId.find('/') != std::string::npos)
+            {
+                Error(response, 404, "Actor not found");
+                return;
+            }
+            send(ResponseActions::GetActor(db, actorId));
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
     if (method == "GET" && path == "/api/v1/admin/edge/config")
     {
         AuthUser auth;
@@ -3499,6 +3824,11 @@ int RunApiServer(const std::string& host, int port,
     {
         AgentIdentity::RunTrustWorker(database, databaseMutex, trustWorkerStop);
     });
+    std::atomic<bool> responseWorkerStop{false};
+    std::thread responseWorker([&]
+    {
+        ResponseActions::RunWorker(database, databaseMutex, responseWorkerStop);
+    });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
@@ -3536,10 +3866,13 @@ int RunApiServer(const std::string& host, int port,
     const bool listening = server.listen(host.c_str(), port);
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
+    responseWorkerStop.store(true);
     if (edgeWorker.joinable())
         edgeWorker.join();
     if (trustWorker.joinable())
         trustWorker.join();
+    if (responseWorker.joinable())
+        responseWorker.join();
     if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';

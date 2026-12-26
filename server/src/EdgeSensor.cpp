@@ -3,6 +3,7 @@
 #include "AgentIdentity.h"
 #include "AiDetections.h"
 #include "Database.h"
+#include "ResponseActions.h"
 
 #include <httplib.h>
 #include <openssl/rand.h>
@@ -12,6 +13,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
@@ -191,6 +193,35 @@ bool MatchesPathPolicy(const std::vector<std::string>& paths, const std::string&
         if (PathMatchesPrefix(path, prefix))
             return true;
     return false;
+}
+
+std::string NetworkGroup(const std::string& address)
+{
+    if (address.empty())
+        return {};
+#ifndef _WIN32
+    in_addr v4{};
+    if (inet_pton(AF_INET, address.c_str(), &v4) == 1)
+    {
+        const std::uint32_t host = ntohl(static_cast<std::uint32_t>(v4.s_addr));
+        in_addr network{};
+        network.s_addr = htonl(host & 0xFFFFFF00u);
+        char buffer[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &network, buffer, sizeof(buffer)))
+            return std::string(buffer) + "/24";
+        return {};
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, address.c_str(), &v6) == 1)
+    {
+        for (int index = 8; index < 16; ++index)
+            v6.s6_addr[index] = 0;
+        char buffer[INET6_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET6, &v6, buffer, sizeof(buffer)))
+            return std::string(buffer) + "/64";
+    }
+#endif
+    return {};
 }
 
 bool IsCrawlerPath(const std::string& path)
@@ -812,14 +843,25 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
             request, telemetrySecret, browserClaimed);
         const bool handshakeOutlier = handshake.handshakeClass == "non_browser";
 
-        const bool protectedPath = MatchesPathPolicy(config.protectedPaths, path);
+        const std::string routeGrade = ResponseActions::RequiredTrustForPath(db, path);
+        const bool protectedPath = MatchesPathPolicy(config.protectedPaths, path) ||
+                                   !routeGrade.empty();
         bool clearanceValid = false;
         bool allowedAgent = false;
+        bool machineAllowed = false;
         if (protectedPath)
         {
             clearanceValid = HasValidClearance(db, request);
+            // No attester is configured, so the highest grade refuses everyone.
+            if (routeGrade == "attested_human")
+                clearanceValid = false;
             if (!clearanceValid)
             {
+                const std::string serviceToken =
+                    request.get_header_value("X-Klyro-Service-Token");
+                if (!serviceToken.empty() &&
+                    ResponseActions::ValidateMachineToken(db, serviceToken))
+                    machineAllowed = true;
                 const std::string candidate = verdict == "verified_crawler"
                     ? agent
                     : (verdict == "pending" ? classification.agent : std::string());
@@ -837,7 +879,7 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         }
         std::string action = "allow";
         bool block = false;
-        if (protectedPath && !clearanceValid && !allowedAgent)
+        if (protectedPath && !clearanceValid && !allowedAgent && !machineAllowed)
         {
             if (config.mode == "enforce")
             {
@@ -872,21 +914,23 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
             return false;
 
         const std::string now = CurrentTimestamp();
+        const std::string networkGroup = NetworkGroup(request.remote_addr);
         db.Execute(
             "INSERT INTO edge_requests(ip_hash, method, page_path, user_agent, agent, "
             "flags, score, verdict, proof_method, delegated, rdns_host, action, mode, "
             "handshake_class, handshake, created_at, updated_at, ai_scraper_name, "
             "ai_scraper_operator, ai_scraper_category, ai_scraper_score, "
             "ai_scraper_confidence, referrer_origin, landing_path, llm_platform, "
-            "llm_category, llm_referral_signal) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "llm_category, llm_referral_signal, network_group) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ipHash, CleanText(request.method, 8), CleanText(path, 512),
             CleanText(rawUserAgent, 300), agent,
             Json(classification.flags).dump(), classification.score, verdict, proofMethod,
             delegated ? 1 : 0, action, config.mode, handshake.handshakeClass,
             handshake.handshake, now, now, scraper.name, scraper.operatorName,
             scraper.category, scraper.score, scraper.confidence, referrerOrigin,
-            landingPath, referral.platform, referral.category, referral.signal);
+            landingPath, referral.platform, referral.category, referral.signal,
+            networkGroup);
         if (verdict == "pending" && !classification.agent.empty())
         {
             const std::int64_t requestId = db.LastInsertId();

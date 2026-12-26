@@ -390,6 +390,13 @@
     if (path === "/admin/edge") return { key: "edge" };
     if (path === "/admin/bot") return { key: "bot" };
     if (path === "/admin/ai-detections") return { key: "ai" };
+    if (path === "/admin/enforcement" || path === "/admin/enforcement/overview") return { key: "enforcement", tab: "overview" };
+    const enforcement = path.match(/^\/admin\/enforcement\/(policy|actions|setup|history)$/);
+    if (enforcement) return { key: "enforcement", tab: enforcement[1] };
+    if (path === "/admin/response-actions") return { key: "enforcement", tab: "actions", legacy: "/admin/enforcement/actions" };
+    if (path === "/admin/actors") return { key: "actors" };
+    const actor = path.match(/^\/admin\/actors\/([^/]+)$/);
+    if (actor) return { key: "actor", id: decodeURIComponent(actor[1]) };
     if (path === "/admin/verified-agents") return { key: "verified", tab: "overview" };
     const verified = path.match(/^\/admin\/verified-agents\/(overview|agents|handshakes|detections|keys)$/);
     if (verified) return { key: "verified", tab: verified[1] };
@@ -407,6 +414,9 @@
     edge: "Edge sensor",
     bot: "Bot detection",
     ai: "AI detections",
+    enforcement: "Enforcement",
+    actors: "Actors",
+    actor: "Actor",
     domains: "Custom domains",
     "api-keys": "API keys",
     properties: "Properties",
@@ -421,6 +431,9 @@
     edge: renderEdge,
     bot: renderBot,
     ai: renderAiDetections,
+    enforcement: renderEnforcement,
+    actors: renderActors,
+    actor: renderActor,
     domains: renderDomains,
     "api-keys": renderApiKeys,
     properties: renderProperties,
@@ -436,10 +449,26 @@
   async function handleRoute() {
     if (!state.user) return;
     const route = parseRoute(location.pathname);
+    if (route.legacy) {
+      history.replaceState({}, "", route.legacy + location.search);
+      return handleRoute();
+    }
+    if (route.key === "enforcement") {
+      const params = new URLSearchParams(location.search);
+      const legacyTab = params.get("tab");
+      if (legacyTab) {
+        const mapped = ENFORCEMENT_LEGACY_TABS[legacyTab] || "overview";
+        params.delete("tab");
+        const query = params.toString();
+        history.replaceState({}, "", "/admin/enforcement/" + mapped + (query ? "?" + query : ""));
+        return handleRoute();
+      }
+    }
     const title = ROUTE_TITLES[route.key] || "Admin";
     document.title = "Klyro | " + title;
+    const activeRoute = route.key === "actor" ? "actors" : route.key;
     $$(".sidebar a[data-route]").forEach((link) => {
-      if (link.dataset.route === route.key) link.setAttribute("aria-current", "page");
+      if (link.dataset.route === activeRoute) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     });
     const seq = ++state.renderSeq;
@@ -1082,6 +1111,14 @@
 
   // ---------- Detections ----------
 
+  function bandedThreshold(value) {
+    const score = Number(value);
+    if (!Number.isFinite(score) || score <= 0) return 80;
+    const clamped = Math.max(1, Math.min(100, Math.floor(score)));
+    if (clamped >= 10) return Math.max(10, Math.floor(clamped / 10) * 10);
+    return clamped;
+  }
+
   function openDetectionDialog(detection) {
     const signatures = Array.isArray(detection.attack_signatures) ? detection.attack_signatures : [];
     const mitre = detection.mitre;
@@ -1115,10 +1152,18 @@
       ["Threat category", detection.threat_category ? badgeHtml(detection.threat_category, detection.threat_category === "attacker" ? "badge-danger" : "badge-warn") : "—"],
       ["MITRE ATT&CK", mitreHtml],
     ];
+    const evidence = [];
+    if (detection.ip_hash) evidence.push(["IP hash (keyed)", detection.ip_hash]);
+    if (detection.user_agent) evidence.push(["User agent", detection.user_agent]);
+    const respondThreshold = bandedThreshold(detection.unified_score);
     const dialog = openDialog({
       title: `Detection #${detection.id}`,
       wide: true,
-      body: `<dl class="dl">${rows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${value}</dd>`).join("")}</dl>
+      body: `<div class="page-actions" style="margin-bottom:14px">
+          <button type="button" class="btn btn-sm btn-primary" id="det-respond">Respond to detections like this</button>
+        </div>
+        ${evidence.length ? `<div class="field" style="margin-bottom:12px"><span class="field-label">Values enforcement keys on</span><div class="chips">${evidence.map(([label, value]) => `<button type="button" class="btn btn-sm" data-copy-value="${esc(value)}">Copy ${esc(label.toLowerCase())}</button>`).join("")}</div></div>` : ""}
+        <dl class="dl">${rows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${value}</dd>`).join("")}</dl>
         <div class="field" style="margin-top:14px"><span class="field-label">Stored request body</span>
           ${requestBody ? `<pre class="code">${esc(requestBody)}</pre>` : `<p class="muted small" style="margin:0">${detection.source === "endpoint" ? "No request body was captured." : "Request bodies are captured only for endpoint decoys."}</p>`}
         </div>
@@ -1127,6 +1172,16 @@
           <h2 id="det-actor-title">Actor history</h2>
           <div id="det-actor-history"><p class="muted small" style="margin:0">Loading actor history…</p></div>
         </section>`,
+      onOpen(dialog) {
+        $$("[data-copy-value]", dialog).forEach((button) => button.addEventListener("click", () => copyText(button.dataset.copyValue)));
+        $("#det-respond", dialog)?.addEventListener("click", () => {
+          if (dialog.open) dialog.close();
+          navigate(enforcementPageUrl("actions", {
+            new: "1", from: "detection", threshold: String(respondThreshold),
+            detection_id: String(detection.id),
+          }));
+        });
+      },
     });
     if (!dialog) return;
     const historyBox = $("#det-actor-history", dialog);
@@ -2251,6 +2306,931 @@
     body.innerHTML = html;
     if (bind) bind(body);
   }
+
+  // ---------- Enforcement and actors ----------
+
+  const ENFORCEMENT_TABS = [
+    ["overview", "Overview"],
+    ["policy", "Policy"],
+    ["actions", "Actions"],
+    ["setup", "Setup"],
+    ["history", "History"],
+  ];
+  const ENFORCEMENT_LEGACY_TABS = {
+    overview: "overview", policy: "policy", actions: "actions", setup: "setup",
+    history: "history", rules: "policy", activity: "overview", integrations: "setup",
+    approval: "actions",
+  };
+  const ENFORCEMENT_PERIODS = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"]];
+  const ENFORCEMENT_PLAN_LABELS = { free: "Free", trial: "Trial", pro: "Pro" };
+  const OUTCOME_LABELS = {
+    delivered: ["Delivered", "badge-ok"],
+    failed: ["Failed", "badge-danger"],
+    withheld: ["Withheld", "badge-warn"],
+    recorded: ["Recorded", "badge-info"],
+    pending: ["Pending", "badge"],
+  };
+  const HISTORY_KIND_LABELS = {
+    all: "All changes", mode: "Mode", response_action: "Response actions", waf: "WAF integrations",
+    waf_block: "IP blocks", route: "Routes", allowlist: "Allowlist", machine_token: "Machine tokens",
+    plan: "Plan", restore: "Restore",
+  };
+  const HISTORY_KINDS = ["mode", "response_action", "waf", "waf_block", "route", "allowlist", "machine_token", "plan", "restore"];
+
+  function enforcementPageUrl(tab, extra) {
+    const params = new URLSearchParams();
+    if (extra) {
+      for (const key of Object.keys(extra)) {
+        if (extra[key] !== undefined && extra[key] !== null && extra[key] !== "") params.set(key, extra[key]);
+      }
+    }
+    const query = params.toString();
+    return "/admin/enforcement/" + tab + (query ? "?" + query : "");
+  }
+
+  function triggerText(trigger, threshold) {
+    if (trigger === "confirmed_rotating_actor") return "A confirmed rotating actor";
+    if (trigger === "high_risk_detection") return "High-risk detection (score ≥ " + fmtNumber(threshold || 80) + ")";
+    if (trigger === "any_detection") return "Any detection";
+    return trigger || "—";
+  }
+
+  function outcomeBadge(outcome) {
+    const [label, tone] = OUTCOME_LABELS[outcome] || [outcome || "—", ""];
+    return badgeHtml(label, tone);
+  }
+
+  function enforcementTabsHtml(tab) {
+    return `<nav class="tabs" aria-label="Enforcement sections">${ENFORCEMENT_TABS.map(([key, label]) =>
+      `<a href="${esc(enforcementPageUrl(key))}" data-link ${key === tab ? 'aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
+  }
+
+  function enforcementOverviewHtml(data) {
+    const counts = data.counts || {};
+    const loop = data.loop || {};
+    const readiness = Array.isArray(data.readiness) ? data.readiness : [];
+    const queue = Array.isArray(data.queue) ? data.queue : [];
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    const mode = data.mode === "enforce" ? "enforce" : "monitor";
+    const plan = data.plan || "trial";
+    return `
+      ${plan === "free" ? bannerHtml("The workspace is on the <strong>Free</strong> plan. Enabled response actions with actions cannot be saved. Disabled rules can still be drafted, edited, and deleted. Change the plan on <a href=\"/admin/enforcement/setup\" data-link>Setup</a>.", "warn") : bannerHtml("The workspace is on the <strong>" + esc(ENFORCEMENT_PLAN_LABELS[plan] || plan) + "</strong> plan. Enabled response actions with actions can be saved.", "info")}
+      <section class="card" aria-labelledby="enf-mode-title">
+        <div class="subhead"><h2 id="enf-mode-title">Enforcement mode</h2>${badgeHtml(mode === "enforce" ? "Enforce" : "Monitor", mode === "enforce" ? "badge-ok" : "badge-warn")}</div>
+        <p class="card-sub">Monitor records the signals enforcement would apply and pushes nothing. Enforce makes the clearance gate active on scoped routes and lets composite signatures deploy to Cloudflare.</p>
+        <form id="enf-mode-form" class="search-row">
+          <div class="radio-cards" style="flex:1 1 420px">
+            <label class="radio-card"><input type="radio" name="mode" value="monitor" ${mode === "monitor" ? "checked" : ""}><span><strong>Monitor</strong><span>Record would-enforce signals. Push and block nothing.</span></span></label>
+            <label class="radio-card"><input type="radio" name="mode" value="enforce" ${mode === "enforce" ? "checked" : ""}><span><strong>Enforce</strong><span>Live enforcement on scoped routes and eligible composite signatures.</span></span></label>
+          </div>
+          <button type="submit" class="btn btn-primary">Save mode</button>
+        </form>
+      </section>
+      <div class="tiles">
+        ${tile("Enabled actions", fmtNumber(counts.enabledActions), fmtNumber(counts.actions) + " response actions")}
+        ${tile("Rotating actors", fmtNumber(counts.rotatingActors), fmtNumber(counts.readyActors) + " ready to arm")}
+        ${tile("Armed actors", fmtNumber(counts.armedActors), "Composite rules active on Cloudflare")}
+        ${tile("Webhooks delivered", fmtNumber(loop.webhooksDelivered), fmtNumber(loop.webhooksFailed) + " failed")}
+        ${tile("Withheld blocks", fmtNumber(loop.withheld), "Automatic WAF changes held by calibration", Number(loop.withheld || 0) > 0 ? "tile-warn" : "")}
+        ${tile("Emails recorded", fmtNumber(loop.emailsRecorded), "Outbox messages for rotating actors")}
+      </div>
+      ${bannerHtml("Block IP and Block actor at WAF are <strong>recorded as withheld</strong> until the deployed scorer is calibrated. Webhook and Email actions are delivered automatically when their trigger fires. In Monitor mode, Cloudflare composite signatures are recorded as would-enforce and pushed nowhere.", "info")}
+      <div class="grid-2">
+        <section class="card" aria-labelledby="enf-readiness-title">
+          <h2 id="enf-readiness-title">Readiness checks</h2>
+          <div class="records" style="margin-top:12px">${readiness.map((check) => `<div class="record"><strong>${esc(check.label)} ${badgeHtml(check.ok ? "Pass" : "Needs setup", check.ok ? "badge-ok" : "badge-warn")}</strong><span class="muted small">${esc(check.detail || "")}</span><div style="margin-top:6px"><a class="btn-link" href="${esc(check.href || "/admin/enforcement/setup")}" data-link>Open</a></div></div>`).join("") || emptyHtml("No readiness checks.")}</div>
+        </section>
+        <section class="card" aria-labelledby="enf-cloudflare-title">
+          <h2 id="enf-cloudflare-title">Cloudflare status</h2>
+          <p class="card-sub">${esc((data.cloudflareStatus && data.cloudflareStatus.note) || "No Cloudflare status.")}</p>
+          <dl class="dl"><dt>Rule pushes</dt><dd><code>${esc((data.cloudflareStatus && data.cloudflareStatus.rulePushes) || "local-ledger")}</code></dd><dt>Organization ID</dt><dd><code>${esc(data.organizationId || "—")}</code></dd></dl>
+        </section>
+      </div>
+      <section class="card" aria-labelledby="enf-composite-title">
+        <div class="subhead"><h2 id="enf-composite-title">Composite signatures</h2><span class="muted small">${fmtNumber(rules.length)} shown</span></div>
+        ${tableHtml([
+          { key: "integration", label: "WAF" }, { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
+          { key: "status", label: "Status" }, { key: "reason", label: "Reason" },
+        ], rules.map((rule) => ({
+          integration: `${esc(rule.integrationName || "WAF")}<span class="sub">${esc(rule.provider || "")}</span>`,
+          actor: esc(rule.actorHandle || rule.actorId || "—"),
+          signature: `<code class="wrap-anywhere">${esc(rule.signature || rule.ja4 || "—")}</code>`,
+          status: badgeHtml(rule.status === "active" ? "Active" : rule.status === "withheld" ? "Withheld" : "Would enforce", rule.status === "active" ? "badge-ok" : rule.status === "withheld" ? "badge-warn" : "badge-info"),
+          reason: esc(rule.reason || "—"),
+        })), "Composite signatures", "No composite signatures yet. They appear when a confirmed rotating actor is ready to arm.")}
+      </section>
+      <section class="card" aria-labelledby="enf-queue-title">
+        <div class="subhead"><h2 id="enf-queue-title">Decision queue</h2><span class="muted small">Latest ${fmtNumber(queue.length)} action results</span></div>
+        ${tableHtml([
+          { key: "time", label: "Time" }, { key: "action", label: "Action" }, { key: "trigger", label: "Trigger" },
+          { key: "target", label: "Target" }, { key: "type", label: "Action type" }, { key: "outcome", label: "Outcome" }, { key: "detail", label: "Detail" },
+        ], queue.map((run) => ({
+          time: fmtDate(run.createdAt),
+          action: `<span class="cell-main">${esc(run.actionName || "—")}</span>`,
+          trigger: esc(triggerText(run.trigger)),
+          target: run.actorHandle ? `${esc(run.actorHandle)}<span class="sub">${esc(run.targetId || "")}</span>` : `<code class="wrap-anywhere">${esc(run.targetId || "—")}</code>`,
+          type: `<code>${esc(run.actionType || "—")}</code>`,
+          outcome: outcomeBadge(run.outcome),
+          detail: esc(run.detail || "—"),
+        })), "Decision queue", "No response action results yet. Create an action and let it match a detection or a confirmed rotating actor.")}
+      </section>`;
+  }
+
+  function enforcementPolicyHtml(data) {
+    const routes = Array.isArray(data.routes) ? data.routes : [];
+    const grades = Array.isArray(data.grades) ? data.grades : [];
+    const gradeLabels = {};
+    for (const grade of grades) gradeLabels[grade.value] = grade.label;
+    const unscoped = Array.isArray(data.unscopedPaths) ? data.unscopedPaths : [];
+    const tokenless = data.tokenless || {};
+    const categories = Array.isArray(tokenless.agentCategories) ? tokenless.agentCategories : [];
+    const tokens = Array.isArray(tokenless.machineTokens) ? tokenless.machineTokens : [];
+    return `
+      ${bannerHtml("Token-enforced routes require a valid clearance token. Real browsers earn one automatically. Verified crawler categories and machine service tokens pass before the token requirement.", "info")}
+      <section class="card" aria-labelledby="enf-routes-title">
+        <div class="subhead"><h2 id="enf-routes-title">Token-enforced routes</h2><button type="button" class="btn btn-sm btn-primary" id="new-enf-route">Scope a route</button></div>
+        ${tableHtml([
+          { key: "pattern", label: "Route pattern" }, { key: "grade", label: "Minimum trust" },
+          { key: "updated", label: "Updated" }, { key: "actions", label: "Actions" },
+        ], routes.map((route) => ({
+          pattern: `<code class="wrap-anywhere">${esc(route.pattern)}</code>`,
+          grade: badgeHtml(gradeLabels[route.minTrust] || route.minTrust, route.minTrust === "attested_human" ? "badge-warn" : "badge-info"),
+          updated: fmtDate(route.updatedAt),
+          actions: `<div class="cell-actions"><button type="button" class="btn btn-sm" data-route-action="edit" data-id="${route.id}">Change grade</button><button type="button" class="btn btn-sm btn-danger" data-route-action="delete" data-id="${route.id}">Delete</button></div>`,
+        })), "Token-enforced routes", "No token-enforced routes. The clearance gate stays off until a route is scoped.")}
+        ${Array.isArray(data.protectedPaths) && data.protectedPaths.length ? `<p class="card-sub" style="margin-top:12px">Edge sensor protected paths (legacy): ${chipsHtml(data.protectedPaths)} <a class="btn-link" href="/admin/edge" data-link>Manage on Edge sensor</a></p>` : ""}
+      </section>
+      ${bannerHtml("The <strong>Attested human</strong> grade needs a Turnstile or Private Access Token attester. No attester is configured, so that grade refuses everyone. See <a href=\"/admin/enforcement/setup\" data-link>Setup</a>.", "warn")}
+      <section class="card" aria-labelledby="enf-unscoped-title">
+        <div class="subhead"><h2 id="enf-unscoped-title">Paths nothing is scoping</h2><span class="muted small">Top paths in the last 30 days</span></div>
+        ${tableHtml([
+          { key: "path", label: "Path" }, { key: "requests", label: "Requests", num: true }, { key: "actions", label: "Actions" },
+        ], unscoped.map((item) => ({
+          path: `<code class="wrap-anywhere">${esc(item.path || "/")}</code>`,
+          requests: fmtNumber(item.requests),
+          actions: `<button type="button" class="btn btn-sm" data-scope-path="${esc(item.path || "/")}">Scope this route</button>`,
+        })), "Unscoped paths", "Every observed path matches a scoped route or protected path.")}
+      </section>
+      <div class="grid-2">
+        <section class="card" aria-labelledby="enf-allowlist-title">
+          <h2 id="enf-allowlist-title">Tokenless clients: verified crawlers</h2>
+          <p class="card-sub">Verified crawler categories pass the clearance gate without a token. They are checked against operator-published ranges and forward-confirmed reverse DNS.</p>
+          <form id="enf-allowlist-form">
+            <div class="check-list" style="flex-direction:column;gap:8px;background:transparent;border:0;padding:0">
+              ${categories.map((category) => `<label class="check"><input type="checkbox" name="agent_categories" value="${esc(category.value)}" ${category.enabled ? "checked" : ""}><span>${esc(category.label)} <code>${esc(category.value)}</code></span></label>`).join("")}
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" style="margin-top:12px">Save allowlist</button>
+          </form>
+        </section>
+        <section class="card" aria-labelledby="enf-tokens-title">
+          <div class="subhead"><h2 id="enf-tokens-title">Machine service tokens</h2><button type="button" class="btn btn-sm btn-primary" id="new-machine-token">Create token</button></div>
+          <p class="card-sub">Per-client credentials for partners, monitors, and jobs. Send the token in the <code>X-Klyro-Service-Token</code> request header. A token is shown once at creation.</p>
+          ${tableHtml([
+            { key: "name", label: "Name" }, { key: "prefix", label: "Prefix" }, { key: "lastUsed", label: "Last used" },
+            { key: "created", label: "Created" }, { key: "actions", label: "Actions" },
+          ], tokens.map((token) => ({
+            name: `<span class="cell-main">${esc(token.name)}</span>${token.revokedAt ? ` ${badgeHtml("Revoked", "badge-danger")}` : ""}`,
+            prefix: `<code>${esc(token.prefix || "")}…</code>`,
+            lastUsed: token.lastUsedAt ? fmtDate(token.lastUsedAt) : "Never",
+            created: fmtDate(token.createdAt),
+            actions: token.revokedAt ? `<span class="muted small">Revoked ${fmtDate(token.revokedAt)}</span>` : `<button type="button" class="btn btn-sm btn-danger" data-token-revoke="${token.id}">Revoke</button>`,
+          })), "Machine service tokens", "No machine service tokens yet.")}
+        </section>
+      </div>`;
+  }
+
+  function enforcementActionsHtml(data, context, plan) {
+    const actions = Array.isArray(data.actions) ? data.actions : [];
+    const rows = actions.map((action) => {
+      const labels = [];
+      const state = action.actions || {};
+      if (state.block_actor) labels.push("Block actor at WAF");
+      if (state.block_ip) labels.push("Block IP");
+      if (state.webhook) labels.push("Webhook");
+      if (state.email) labels.push("Email");
+      return {
+        name: `<span class="cell-main">${esc(action.name)}</span>${action.description ? `<span class="sub">${esc(action.description)}</span>` : ""}`,
+        trigger: esc(triggerText(action.trigger, action.score_threshold)),
+        actions: labels.length ? chipsHtml(labels) : "—",
+        state: badgeHtml(action.enabled ? "Enabled" : "Disabled", action.enabled ? "badge-ok" : "badge"),
+        updated: fmtDate(action.updated_at),
+        buttons: `<div class="cell-actions"><button type="button" class="btn btn-sm" data-action-op="edit" data-id="${action.id}">Edit</button><button type="button" class="btn btn-sm" data-action-op="toggle" data-id="${action.id}">${action.enabled ? "Disable" : "Enable"}</button><button type="button" class="btn btn-sm btn-danger" data-action-op="delete" data-id="${action.id}">Delete</button></div>`,
+      };
+    });
+    return `
+      ${context && context.label ? bannerHtml(esc(context.label), "info") : ""}
+      ${plan === "free" ? bannerHtml("The workspace is on the <strong>Free</strong> plan. You can save a new rule only while it is disabled. Existing enabled rules still run.", "warn") : ""}
+      ${data.wafConnected ? "" : bannerHtml("No WAF is connected. Block actions need a connected AWS WAF or Cloudflare integration. <a href=\"/admin/enforcement/setup\" data-link>Connect a WAF</a>", "warn")}
+      ${bannerHtml("Each Response Action has a name, an enabled toggle, one trigger, and one or more actions. Block actor at WAF and Email are offered only on the confirmed rotating actor trigger. Automatic blocks are recorded as withheld until the scorer is calibrated.", "info")}
+      <div class="page-actions" style="margin-bottom:14px"><button type="button" class="btn btn-primary" id="new-response-action">New action</button></div>
+      <section class="card" aria-labelledby="enf-actions-title">
+        <div class="subhead"><h2 id="enf-actions-title">Response Actions</h2><span class="muted small">${fmtNumber(actions.length)} configured</span></div>
+        ${tableHtml([
+          { key: "name", label: "Name" }, { key: "trigger", label: "Trigger" }, { key: "actions", label: "Actions" },
+          { key: "state", label: "State" }, { key: "updated", label: "Updated" }, { key: "buttons", label: "Actions" },
+        ], rows, "Response Actions", "No response actions yet. Create one to automate a WAF block, webhook, or email.")}
+      </section>`;
+  }
+
+  function openWebhookSecretDialog(secret) {
+    openDialog({
+      title: "Webhook signing secret",
+      body: `<div class="banner banner-warn"><strong>Copy this secret now.</strong> Use it to verify the <code>X-Klyro-Signature</code> header (HMAC-SHA256 of the raw body, prefixed with <code>sha256=</code>).</div>
+        <div class="field"><span class="field-label">Signing secret</span><div class="copy-field"><code id="webhook-secret-value">${esc(secret)}</code><button type="button" class="btn btn-sm btn-primary" id="copy-webhook-secret">Copy</button></div></div>`,
+      onOpen(dialog) {
+        $("#copy-webhook-secret", dialog)?.addEventListener("click", () => copyText(secret));
+      },
+    });
+  }
+
+  function openResponseActionDialog(options) {
+    const action = options.action || null;
+    const context = options.context || {};
+    const wafConnected = Boolean(options.wafConnected);
+    const plan = options.plan || "trial";
+    const editing = Boolean(action);
+    const triggerDefault = (action && action.trigger) || context.trigger || "high_risk_detection";
+    const thresholdDefault = (action && action.score_threshold) || context.threshold || 80;
+    const state = (action && action.actions) || { block_actor: false, block_ip: false, webhook: "", email: "" };
+    const body = `
+      ${context.label ? bannerHtml(esc(context.label), "info") : ""}
+      <div class="field"><label for="ra-name">Name</label><input id="ra-name" name="name" type="text" maxlength="100" required placeholder="e.g. Block rotating scrapers" value="${esc(action ? action.name : "")}"></div>
+      <div class="field"><label for="ra-description">Description</label><input id="ra-description" name="description" type="text" maxlength="500" value="${esc(action ? action.description || "" : "")}"></div>
+      <fieldset class="fieldset"><legend>Trigger</legend>
+        <div class="radio-cards" style="flex-direction:column">
+          <label class="radio-card"><input type="radio" name="trigger" value="confirmed_rotating_actor" ${triggerDefault === "confirmed_rotating_actor" ? "checked" : ""}><span><strong>A confirmed rotating actor</strong><span>An actor confirmed rotating across multiple addresses with high aggregate threat.</span></span></label>
+          <label class="radio-card"><input type="radio" name="trigger" value="high_risk_detection" ${triggerDefault === "high_risk_detection" ? "checked" : ""}><span><strong>A high-risk detection</strong><span>A single detection meets your score threshold.</span></span></label>
+          <label class="radio-card"><input type="radio" name="trigger" value="any_detection" ${triggerDefault === "any_detection" ? "checked" : ""}><span><strong>Any detection</strong><span>Every detection fires the action.</span></span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="ra-threshold-field"><label for="ra-threshold">Score threshold</label><input id="ra-threshold" name="score_threshold" type="number" min="1" max="100" step="1" value="${esc(String(thresholdDefault))}"><span class="hint">Default 80. A detection at or above this score fires the action.</span></div>
+      <fieldset class="fieldset"><legend>Actions</legend>
+        <div class="check-list" style="flex-direction:column;gap:10px;background:transparent;border:0;padding:0">
+          <label class="check"><input type="checkbox" id="ra-block-actor" name="block_actor" ${state.block_actor ? "checked" : ""}><span><strong>Block actor at WAF</strong><span class="hint" style="display:block">Pushes a JA4 fingerprint rule to the connected WAF, blocking the actor across every IP. Requires the rotating-actor trigger and a connected WAF.</span></span></label>
+          <label class="check"><input type="checkbox" id="ra-block-ip" name="block_ip" ${state.block_ip ? "checked" : ""}><span><strong>Block IP</strong><span class="hint" style="display:block">Adds IP addresses to the WAF block list with automatic expiry. On the rotating-actor trigger it covers every address the actor used.</span></span></label>
+          <label class="check"><input type="checkbox" id="ra-webhook-toggle" name="webhook_toggle" ${state.webhook ? "checked" : ""}><span><strong>Webhook</strong><span class="hint" style="display:block">POSTs a JSON event to an https:// URL you provide.</span></span></label>
+          <label class="check"><input type="checkbox" id="ra-email-toggle" name="email_toggle" ${state.email ? "checked" : ""}><span><strong>Email</strong><span class="hint" style="display:block">Emails a recipient when an actor is confirmed rotating. Requires the rotating-actor trigger.</span></span></label>
+        </div>
+        <div class="field" id="ra-webhook-field" style="margin-top:12px"><label for="ra-webhook">Webhook URL</label><input id="ra-webhook" name="webhook_url" type="url" maxlength="512" placeholder="https://example.com/hooks/klyro" value="${esc(state.webhook || "")}"></div>
+        <div class="field" id="ra-email-field" style="margin-top:12px"><label for="ra-email">Email recipient</label><input id="ra-email" name="email_recipient" type="email" maxlength="254" placeholder="security@example.com" value="${esc(state.email || "")}"></div>
+      </fieldset>
+      ${!wafConnected ? `<p class="form-note">No WAF is connected. Connect one on <a href="/admin/enforcement/setup" data-link>Setup</a> before you add block actions.</p>` : ""}
+      <p class="form-note">${plan === "free" ? "The workspace is on Free. Save this rule disabled, or change the plan on Setup." : "Enabled rules with actions are saved on the active plan."} Automatic WAF blocking is recorded as withheld until the scorer is calibrated.</p>
+      <label class="check"><input type="checkbox" name="enabled" ${!action || action.enabled ? "checked" : ""}><span><strong>Enabled</strong><span class="hint" style="display:block">Disabled rules are drafted and never evaluated.</span></span></label>`;
+    openDialog({
+      title: editing ? "Edit response action" : "New response action",
+      wide: true,
+      submitLabel: editing ? "Save changes" : "Create action",
+      body,
+      onOpen(dialog) {
+        const form = $("form", dialog);
+        const thresholdField = $("#ra-threshold-field", dialog);
+        const blockActor = $("#ra-block-actor", dialog);
+        const blockIp = $("#ra-block-ip", dialog);
+        const webhookToggle = $("#ra-webhook-toggle", dialog);
+        const webhookField = $("#ra-webhook-field", dialog);
+        const emailToggle = $("#ra-email-toggle", dialog);
+        const emailField = $("#ra-email-field", dialog);
+        function sync() {
+          const trigger = (form.querySelector('input[name="trigger"]:checked') || {}).value || "high_risk_detection";
+          const rotating = trigger === "confirmed_rotating_actor";
+          thresholdField.hidden = trigger !== "high_risk_detection";
+          blockActor.disabled = !rotating || !wafConnected;
+          if (!rotating) blockActor.checked = false;
+          blockIp.disabled = !wafConnected;
+          if (!wafConnected) blockIp.checked = false;
+          emailToggle.disabled = !rotating;
+          if (!rotating) emailToggle.checked = false;
+          webhookField.hidden = !webhookToggle.checked;
+          emailField.hidden = !emailToggle.checked || !rotating;
+        }
+        $$('input[name="trigger"]', dialog).forEach((input) => input.addEventListener("change", sync));
+        [webhookToggle, emailToggle].forEach((input) => input.addEventListener("change", sync));
+        sync();
+      },
+      onSubmit: async (form) => {
+        const fd = new FormData(form);
+        const name = String(fd.get("name") || "").trim();
+        if (!name) throw new Error("Name is required.");
+        const trigger = String(fd.get("trigger") || "");
+        if (!trigger) throw new Error("Choose a trigger.");
+        const rotating = trigger === "confirmed_rotating_actor";
+        const actions = {
+          block_actor: rotating && Boolean(fd.get("block_actor")),
+          block_ip: Boolean(fd.get("block_ip")),
+          webhook: fd.get("webhook_toggle") ? String(fd.get("webhook_url") || "").trim() : "",
+          email: rotating && fd.get("email_toggle") ? String(fd.get("email_recipient") || "").trim() : "",
+        };
+        if (fd.get("webhook_toggle") && !actions.webhook) throw new Error("Enter the webhook URL or clear the Webhook action.");
+        if (actions.webhook && !/^https:\/\//i.test(actions.webhook)) throw new Error("Webhook URL must start with https://");
+        if (fd.get("email_toggle") && rotating && !actions.email) throw new Error("Enter the email recipient or clear the Email action.");
+        if (!actions.block_actor && !actions.block_ip && !actions.webhook && !actions.email) throw new Error("Choose at least one action.");
+        const payload = { name, description: String(fd.get("description") || "").trim(), enabled: Boolean(fd.get("enabled")), trigger, actions };
+        if (trigger === "high_risk_detection") {
+          const threshold = Number(fd.get("score_threshold"));
+          if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) throw new Error("Score threshold must be a whole number from 1 to 100.");
+          payload.score_threshold = threshold;
+        }
+        const result = editing
+          ? await api("/api/v1/admin/response-actions/" + action.id, { method: "PUT", body: payload })
+          : await api("/api/v1/admin/response-actions", { method: "POST", body: payload });
+        notify(editing ? "Response action saved." : "Response action created.");
+        await handleRoute();
+        if (result && result.webhook_secret) setTimeout(() => openWebhookSecretDialog(result.webhook_secret), 0);
+      },
+    });
+  }
+
+  function enforcementSetupHtml(data) {
+    const integrations = (data.waf && Array.isArray(data.waf.integrations)) ? data.waf.integrations : [];
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    const plans = Array.isArray(data.plans) ? data.plans : [];
+    const clearance = data.clearance || {};
+    const edgeValidator = data.edgeValidator || {};
+    const attester = clearance.attester || {};
+    const cloudflare = data.cloudflareStatus || {};
+    return `
+      <section class="card" aria-labelledby="enf-waf-title">
+        <div class="subhead"><h2 id="enf-waf-title">WAF connections</h2><button type="button" class="btn btn-sm btn-primary" id="new-waf-integration">Add WAF integration</button></div>
+        <p class="card-sub">Block actions push to a connected WAF. Klyro records managed IP sets and fingerprint rules in its own enforcement ledger.</p>
+        ${tableHtml([
+          { key: "name", label: "Name" }, { key: "target", label: "Target" }, { key: "action", label: "IP set action" },
+          { key: "duration", label: "IP block duration" }, { key: "status", label: "Status" },
+          { key: "usage", label: "Managed rules" }, { key: "buttons", label: "Actions" },
+        ], integrations.map((item) => ({
+          name: `<span class="cell-main">${esc(item.name)}</span><span class="sub">${esc(item.providerLabel || item.provider)}${item.region ? " · " + esc(item.region) : ""}${item.scope ? " · " + esc(item.scope) : ""}</span>`,
+          target: `<span class="wrap-anywhere">${esc(item.target || "—")}</span>${item.provider === "cloudflare" ? `<span class="sub">Bot Management: ${item.botManagement ? "available" : "not available"}</span>` : ""}`,
+          action: badgeHtml(item.action === "count" ? "Count" : "Block", item.action === "count" ? "badge-warn" : "badge-ok"),
+          duration: fmtNumber(item.ipBlockDurationHours) + " h",
+          status: item.testStatus === "passed" ? badgeHtml("Test passed", "badge-ok") : badgeHtml("Untested", "badge"),
+          usage: `${fmtNumber(item.activeRules)} active · ${fmtNumber(item.wouldEnforceRules)} would enforce · ${fmtNumber(item.withheldRules)} withheld<span class="sub">${fmtNumber(item.activeBlockCount)} active IP blocks</span>`,
+          buttons: `<div class="cell-actions"><button type="button" class="btn btn-sm" data-waf-op="test" data-id="${item.id}">Test</button>${item.provider === "cloudflare" ? `<button type="button" class="btn btn-sm" data-waf-op="zone-check" data-id="${item.id}">Zone check</button>` : ""}<button type="button" class="btn btn-sm" data-waf-op="manage" data-id="${item.id}">Block an address</button><button type="button" class="btn btn-sm" data-waf-op="edit" data-id="${item.id}">Edit</button><button type="button" class="btn btn-sm btn-danger" data-waf-op="delete" data-id="${item.id}">Remove</button></div>`,
+        })), "WAF connections", "No WAF is connected yet. Add AWS WAF or Cloudflare to enable block actions.")}
+      </section>
+      <div class="grid-2">
+        <section class="card" aria-labelledby="enf-clearance-title">
+          <h2 id="enf-clearance-title">Clearance token setup</h2>
+          <p class="card-sub">The site key is publishable and used by the browser script to mint clearance tokens in the background.</p>
+          <div class="field"><span class="field-label">Site key (organization ID)</span><div class="copy-field"><code>${esc(data.siteKey || "—")}</code><button type="button" class="btn btn-sm" data-copy-value="${esc(data.siteKey || "")}">Copy</button></div></div>
+          <dl class="dl">
+            <dt>Cookie</dt><dd><code>${esc(clearance.cookieName || "klyro_edge_clearance")}</code></dd>
+            <dt>Clearance endpoint</dt><dd><code>${esc(clearance.clearanceEndpoint || "/api/v1/edge/clearance")}</code></dd>
+            <dt>Active tokens</dt><dd>${fmtNumber(clearance.activeTokens)}</dd>
+            <dt>Machine tokens</dt><dd>${fmtNumber(clearance.machineTokens)}</dd>
+          </dl>
+          <p class="card-sub" style="margin-top:12px">${badgeHtml(attester.configured ? "Attester configured" : "Attester not configured", attester.configured ? "badge-ok" : "badge-warn")} ${esc(attester.detail || "")}</p>
+        </section>
+        <section class="card" aria-labelledby="enf-validator-title">
+          <h2 id="enf-validator-title">Edge validator</h2>
+          <p class="card-sub">The edge sensor checks scoped routes and serves the clearance endpoint. <a class="btn-link" href="/admin/edge" data-link>Open Edge sensor</a></p>
+          <dl class="dl">
+            <dt>Status</dt><dd>${badgeHtml(edgeValidator.deployed ? "Deployed" : "Not deployed", edgeValidator.deployed ? "badge-ok" : "badge-warn")}</dd>
+            <dt>Edge mode</dt><dd>${esc(edgeValidator.mode || "monitor")}</dd>
+            <dt>Endpoint</dt><dd><code>${esc(edgeValidator.endpoint || "/api/v1/edge/clearance")}</code></dd>
+            <dt>Browser script</dt><dd><code>${esc(edgeValidator.script || "/bot-detection.js")}</code></dd>
+          </dl>
+          <p class="card-sub" style="margin-top:12px">${esc(edgeValidator.detail || "")}</p>
+        </section>
+      </div>
+      <section class="card" aria-labelledby="enf-plan-title">
+        <h2 id="enf-plan-title">Workspace plan</h2>
+        <p class="card-sub">Saving an enabled Response Action that has actions requires a paid plan or an active trial. On Free the API answers <code>402 upgrade_required</code>. Disabled rules can still be drafted, edited, and deleted.</p>
+        <form id="enf-plan-form" class="search-row">
+          <div class="field" style="margin:0;min-width:200px"><label for="enf-plan-select">Plan</label><select id="enf-plan-select" name="plan">${options(plans.map((item) => [item.value, item.label]), data.plan || "trial")}</select></div>
+          <button type="submit" class="btn btn-primary btn-sm">Save plan</button>
+        </form>
+        <p class="card-sub" style="margin-top:10px;margin-bottom:0">${esc((plans.find((item) => item.value === data.plan) || {}).note || "")}</p>
+      </section>
+      <section class="card" aria-labelledby="enf-rules-title">
+        <div class="subhead"><h2 id="enf-rules-title">Managed fingerprint rules</h2><span class="muted small">${fmtNumber(rules.length)} shown</span></div>
+        ${tableHtml([
+          { key: "integration", label: "WAF" }, { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
+          { key: "status", label: "Status" }, { key: "reason", label: "Reason" },
+        ], rules.map((rule) => ({
+          integration: esc(rule.integrationName || "—"),
+          actor: esc(rule.actorHandle || rule.actorId || "—"),
+          signature: `<code class="wrap-anywhere">${esc(rule.signature || "—")}</code>`,
+          status: badgeHtml(rule.status === "active" ? "Active" : rule.status === "withheld" ? "Withheld" : "Would enforce", rule.status === "active" ? "badge-ok" : rule.status === "withheld" ? "badge-warn" : "badge-info"),
+          reason: esc(rule.reason || "—"),
+        })), "Managed fingerprint rules", "No composite signatures yet.")}
+      </section>
+      ${bannerHtml("Cloudflare status: " + esc(cloudflare.note || ""), "info")}`;
+  }
+
+  function openWafDialog(integration) {
+    const editing = Boolean(integration);
+    const provider = (integration && integration.provider) || "aws_waf";
+    const body = `
+      <div class="field"><label for="waf-provider">Provider</label><select id="waf-provider" name="provider">${options([["aws_waf", "AWS WAF"], ["cloudflare", "Cloudflare"]], provider)}</select></div>
+      <div class="field"><label for="waf-name">Name</label><input id="waf-name" name="name" type="text" maxlength="100" required placeholder="e.g. Production WAF" value="${esc(integration ? integration.name : "")}"></div>
+      <div class="field"><label for="waf-target" id="waf-target-label">Web ACL ARN or name</label><input id="waf-target" name="target" type="text" maxlength="512" required value="${esc(integration ? integration.target : "")}"></div>
+      <div id="waf-aws-fields">
+        <div class="field-row">
+          <div class="field"><label for="waf-region">AWS region</label><input id="waf-region" name="region" type="text" maxlength="64" placeholder="us-east-1" value="${esc(integration ? integration.region || "" : "us-east-1")}"></div>
+          <div class="field"><label for="waf-scope">Scope</label><select id="waf-scope" name="scope">${options([["REGIONAL", "Regional (ALB, API Gateway, etc.)"], ["CLOUDFRONT", "CloudFront (Global)"]], integration ? integration.scope : "REGIONAL")}</select></div>
+        </div>
+      </div>
+      <div id="waf-cloudflare-fields">
+        <div class="field-row">
+          <div class="field"><label for="waf-zone-id">Zone ID</label><input id="waf-zone-id" name="zone_id" type="text" maxlength="128" value="${esc(integration ? integration.zoneId || "" : "")}"></div>
+          <div class="field"><label for="waf-account-id">Account ID</label><input id="waf-account-id" name="account_id" type="text" maxlength="128" value="${esc(integration ? integration.accountId || "" : "")}"></div>
+        </div>
+        <label class="check" style="margin-bottom:13px"><input type="checkbox" id="waf-bot-management" name="bot_management" ${integration && integration.botManagement ? "checked" : ""}><span><strong>Bot Management available</strong><span class="hint" style="display:block">Fingerprint (JA4) rules need Cloudflare Bot Management. Block IP and session clearance do not.</span></span></label>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="waf-action">IP set rule action</label><select id="waf-action" name="action">${options([["block", "Block"], ["count", "Count (Monitor only)"]], integration ? integration.action : "block")}</select><span class="hint">The managed fingerprint rule is always created with the Block action.</span></div>
+        <div class="field"><label for="waf-duration">IP block duration (hours)</label><input id="waf-duration" name="ip_block_duration_hours" type="number" min="1" max="8760" step="1" value="${integration ? integration.ipBlockDurationHours : 24}"><span class="hint">1–8760. Default 24. IP blocks expire automatically.</span></div>
+      </div>`;
+    openDialog({
+      title: editing ? "Edit WAF integration" : "Add WAF integration",
+      wide: true,
+      submitLabel: editing ? "Save integration" : "Create integration",
+      body,
+      onOpen(dialog) {
+        const providerSelect = $("#waf-provider", dialog);
+        function sync() {
+          const value = providerSelect.value;
+          $("#waf-aws-fields", dialog).hidden = value !== "aws_waf";
+          $("#waf-cloudflare-fields", dialog).hidden = value !== "cloudflare";
+          $("#waf-target-label", dialog).textContent = value === "cloudflare" ? "Zone name (domain)" : "Web ACL ARN or name";
+          $("#waf-target", dialog).placeholder = value === "cloudflare" ? "example.com" : "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/abc";
+        }
+        providerSelect.addEventListener("change", sync);
+        sync();
+      },
+      onSubmit: async (form) => {
+        const fd = new FormData(form);
+        const picked = String(fd.get("provider") || "aws_waf");
+        const payload = {
+          provider: picked,
+          name: String(fd.get("name") || "").trim(),
+          target: String(fd.get("target") || "").trim(),
+          action: String(fd.get("action") || "block"),
+          ip_block_duration_hours: Number(fd.get("ip_block_duration_hours") || 24),
+        };
+        if (!payload.name) throw new Error("Name is required.");
+        if (!payload.target) throw new Error(picked === "cloudflare" ? "Zone name is required." : "Web ACL ARN or name is required.");
+        if (picked === "aws_waf") {
+          payload.region = String(fd.get("region") || "").trim();
+          payload.scope = String(fd.get("scope") || "REGIONAL");
+        } else {
+          payload.zone_id = String(fd.get("zone_id") || "").trim();
+          payload.account_id = String(fd.get("account_id") || "").trim();
+          payload.bot_management = Boolean(fd.get("bot_management"));
+        }
+        if (!Number.isInteger(payload.ip_block_duration_hours) || payload.ip_block_duration_hours < 1 || payload.ip_block_duration_hours > 8760) throw new Error("IP block duration must be a whole number from 1 to 8760 hours.");
+        if (editing) await api("/api/v1/admin/waf-integrations/" + integration.id, { method: "PUT", body: payload });
+        else await api("/api/v1/admin/waf-integrations", { method: "POST", body: payload });
+        notify(editing ? "WAF integration saved." : "WAF integration connected.");
+        await handleRoute();
+      },
+    });
+  }
+
+  function showZoneCheckDialog(result) {
+    const checks = result.checks || {};
+    const labels = [["authenticates", "Authentication"], ["ja4Field", "JA4 field (Bot Management)"], ["plainRule", "Plain rule round-trip"]];
+    openDialog({
+      title: "Cloudflare zone check",
+      wide: true,
+      body: `<p class="card-sub">Zone: <code>${esc(result.zone || "—")}</code>. Checked ${fmtDate(result.checkedAt)}. The check creates a harmless canary rule, deletes it, and reports each result separately.</p>
+        <div class="records">${labels.map(([key, label]) => { const check = checks[key] || {}; return `<div class="record"><strong>${esc(label)} ${badgeHtml(check.ok ? "Pass" : "Fail", check.ok ? "badge-ok" : "badge-danger")}</strong><span class="muted small">${esc(check.detail || "")}</span></div>`; }).join("")}</div>`,
+    });
+  }
+
+  function openWafBlocksDialog(integration) {
+    openDialog({
+      title: "Block an address on " + integration.name,
+      wide: true,
+      body: `<p class="card-sub">IP blocks in the managed set expire automatically. The default duration is ${fmtNumber(integration.ipBlockDurationHours)} hours and the IP set rule action is <strong>${esc(integration.action === "count" ? "Count" : "Block")}</strong>.</p>
+        <div class="search-row" style="align-items:flex-end">
+          <div class="field" style="flex:1 1 220px;margin:0"><label for="waf-block-address">IP address</label><input id="waf-block-address" type="text" maxlength="45" placeholder="203.0.113.7"></div>
+          <div class="field" style="flex:0 1 130px;margin:0"><label for="waf-block-duration">Hours</label><input id="waf-block-duration" type="number" min="1" max="8760" step="1" value="${integration.ipBlockDurationHours}"></div>
+        </div>
+        <div class="field" style="margin-top:10px"><label for="waf-block-reason">Reason</label><input id="waf-block-reason" type="text" maxlength="200" placeholder="Optional note"></div>
+        <button type="button" class="btn btn-primary btn-sm" id="waf-block-submit">Block address</button>
+        <div id="waf-blocks-list" style="margin-top:14px"><p class="muted small">Loading IP blocks…</p></div>`,
+      onOpen(dialog) {
+        const list = $("#waf-blocks-list", dialog);
+        async function load() {
+          try {
+            const data = await api("/api/v1/admin/waf-integrations/" + integration.id + "/blocks");
+            if (!list.isConnected) return;
+            const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+            list.innerHTML = tableHtml([
+              { key: "address", label: "Address" }, { key: "reason", label: "Reason" }, { key: "expires", label: "Expires" },
+              { key: "status", label: "Status" }, { key: "buttons", label: "" },
+            ], blocks.map((block) => ({
+              address: `<code>${esc(block.address)}</code>`,
+              reason: esc(block.reason || "—"),
+              expires: fmtDate(block.expiresAt),
+              status: badgeHtml(block.active ? "Active" : "Expired", block.active ? "badge-ok" : "badge"),
+              buttons: block.active ? `<button type="button" class="btn btn-sm btn-danger" data-waf-block-remove="${block.id}">Remove</button>` : "",
+            })), "IP blocks", "No IP addresses are blocked on this integration.");
+            $$("[data-waf-block-remove]", list).forEach((button) => button.addEventListener("click", async () => {
+              try {
+                await api("/api/v1/admin/waf-blocks/" + Number(button.dataset.wafBlockRemove), { method: "DELETE" });
+                notify("IP block removed.");
+                await load();
+              } catch (error) { notify(error.message || "Could not remove IP block.", "error"); }
+            }));
+          } catch (error) {
+            if (list.isConnected) list.innerHTML = `<div class="banner banner-danger" role="alert">${esc(error.message)}</div>`;
+          }
+        }
+        $("#waf-block-submit", dialog)?.addEventListener("click", async () => {
+          const address = String($("#waf-block-address", dialog).value || "").trim();
+          const hours = Number($("#waf-block-duration", dialog).value);
+          const reason = String($("#waf-block-reason", dialog).value || "").trim();
+          if (!address) { notify("Enter an IP address.", "error"); return; }
+          if (!Number.isInteger(hours) || hours < 1 || hours > 8760) { notify("Duration must be a whole number from 1 to 8760 hours.", "error"); return; }
+          try {
+            await api("/api/v1/admin/waf-integrations/" + integration.id + "/blocks", { method: "POST", body: { address, duration_hours: hours, reason } });
+            notify("Address blocked.");
+            $("#waf-block-address", dialog).value = "";
+            $("#waf-block-reason", dialog).value = "";
+            await load();
+            await handleRoute();
+          } catch (error) { notify(error.message || "Could not block address.", "error"); }
+        });
+        load();
+      },
+    });
+  }
+
+  function enforcementHistoryHtml(data, filters) {
+    const items = Array.isArray(data.items) ? data.items : [];
+    const kindOptions = [["all", "All changes"]].concat(HISTORY_KINDS.map((kind) => [kind, HISTORY_KIND_LABELS[kind] || kind]));
+    return `
+      <form class="toolbar" id="enf-history-filters" role="search" aria-label="Filter enforcement history">
+        <div class="field narrow"><label for="enf-history-kind">Kind of change</label><select id="enf-history-kind" name="kind">${options(kindOptions, filters.kind)}</select></div>
+        <div class="field narrow"><label for="enf-history-period">Period</label><select id="enf-history-period" name="period">${options(ENFORCEMENT_PERIODS, filters.period)}</select></div>
+        <div class="toolbar-actions"><button type="submit" class="btn btn-sm">Apply filters</button></div>
+      </form>
+      ${Number(data.totalAll || 0) === 0
+        ? emptyHtml("No enforcement changes recorded yet. Mode flips, response actions, WAF changes, routes, allowlist toggles, and credentials appear here.")
+        : tableHtml([
+            { key: "time", label: "Time" }, { key: "kind", label: "Kind" }, { key: "summary", label: "Change" },
+            { key: "admin", label: "By" }, { key: "restore", label: "Restore" },
+          ], items.map((item) => ({
+            time: fmtDate(item.createdAt),
+            kind: badgeHtml(HISTORY_KIND_LABELS[item.kind] || item.kind, item.kind === "restore" ? "badge-info" : ""),
+            summary: `<span class="cell-main">${esc(item.summary)}</span>`,
+            admin: item.adminUsername ? esc(item.adminUsername) : "System",
+            restore: item.restorable ? `<button type="button" class="btn btn-sm" data-restore-audit="${item.id}">Restore this configuration</button>` : `<span class="muted small">—</span>`,
+          })), "Enforcement history", "No enforcement changes matched these filters.")}`;
+  }
+
+  async function renderEnforcement(view, route, seq) {
+    const tab = route.tab || "overview";
+    view.innerHTML = pageHead("Enforcement", "When a trigger condition is met, Klyro runs the actions you configured: block actions at your WAF, send a webhook, or email your team.", `<button type="button" class="btn btn-ghost" id="refresh-enforcement">Refresh</button>`) +
+      enforcementTabsHtml(tab) + `<div id="enf-body"><p class="muted" style="padding:20px 0">Loading enforcement…</p></div>`;
+    $("#refresh-enforcement", view)?.addEventListener("click", () => handleRoute());
+    const body = $("#enf-body", view);
+    if (tab === "overview") {
+      const data = await api("/api/v1/admin/enforcement");
+      if (!isCurrent(seq)) return;
+      body.innerHTML = enforcementOverviewHtml(data);
+      $("#enf-mode-form", body)?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const mode = String(new FormData(event.currentTarget).get("mode") || "");
+        try {
+          await api("/api/v1/admin/enforcement/mode", { method: "PUT", body: { mode } });
+          notify("Enforcement mode saved: " + mode + ".");
+          await handleRoute();
+        } catch (error) { notify(error.message || "Could not save enforcement mode.", "error"); }
+      });
+    } else if (tab === "policy") {
+      const data = await api("/api/v1/admin/enforcement/policy");
+      if (!isCurrent(seq)) return;
+      body.innerHTML = enforcementPolicyHtml(data);
+      bindEnforcementPolicy(body, data);
+    } else if (tab === "actions") {
+      await renderEnforcementActions(body);
+    } else if (tab === "setup") {
+      const data = await api("/api/v1/admin/enforcement/setup");
+      if (!isCurrent(seq)) return;
+      body.innerHTML = enforcementSetupHtml(data);
+      bindEnforcementSetup(body, data);
+    } else if (tab === "history") {
+      await renderEnforcementHistory(body);
+    }
+  }
+
+  function bindEnforcementPolicy(body, data) {
+    const routes = Array.isArray(data.routes) ? data.routes : [];
+    const byId = new Map(routes.map((item) => [Number(item.id), item]));
+    function openRouteDialog(existing, presetPattern) {
+      const editing = Boolean(existing);
+      const grades = Array.isArray(data.grades) ? data.grades : [];
+      const selected = existing ? existing.minTrust : "any_valid_token";
+      openDialog({
+        title: editing ? "Change minimum trust" : "Scope a route",
+        submitLabel: editing ? "Save grade" : "Scope route",
+        body: `${editing ? `<p class="card-sub">Route: <code>${esc(existing.pattern)}</code></p>` : `<div class="field"><label for="route-pattern">Route pattern</label><input id="route-pattern" name="pattern" type="text" maxlength="512" required placeholder="/checkout/*" value="${esc(presetPattern || "")}"><span class="hint">Supports * wildcards, e.g. /checkout/* or /api/private/*.</span></div>`}<div class="field"><label for="route-grade">Minimum trust</label><select id="route-grade" name="min_trust">${options(grades.map((grade) => [grade.value, grade.label]), selected)}</select><span class="hint">${esc((grades.find((grade) => grade.value === selected) || {}).description || "")}</span></div>`,
+        onSubmit: async (form) => {
+          const fd = new FormData(form);
+          const grade = String(fd.get("min_trust") || "any_valid_token");
+          if (editing) await api("/api/v1/admin/enforcement/routes/" + existing.id, { method: "PATCH", body: { min_trust: grade } });
+          else {
+            const pattern = String(fd.get("pattern") || "").trim();
+            if (!pattern.startsWith("/")) throw new Error("Route pattern must start with /.");
+            await api("/api/v1/admin/enforcement/routes", { method: "POST", body: { pattern, min_trust: grade } });
+          }
+          notify(editing ? "Route grade saved." : "Route scoped.");
+          await handleRoute();
+        },
+      });
+    }
+    $("#new-enf-route", body)?.addEventListener("click", () => openRouteDialog(null, ""));
+    $$("[data-scope-path]", body).forEach((button) => button.addEventListener("click", () => openRouteDialog(null, button.dataset.scopePath)));
+    $$("[data-route-action]", body).forEach((button) => button.addEventListener("click", async () => {
+      const routeItem = byId.get(Number(button.dataset.id));
+      if (!routeItem) return;
+      if (button.dataset.routeAction === "edit") { openRouteDialog(routeItem, ""); return; }
+      const ok = await confirmDialog({ title: "Delete route scope?", message: `Remove ${routeItem.pattern}? Enforced requests there no longer require a clearance token.`, confirmLabel: "Delete route", danger: true });
+      if (!ok) return;
+      try { await api("/api/v1/admin/enforcement/routes/" + routeItem.id, { method: "DELETE" }); notify("Route removed."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not remove route.", "error"); }
+    }));
+    $("#enf-allowlist-form", body)?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const fd = new FormData(event.currentTarget);
+      const agentExceptions = fd.getAll("agent_categories").map(String);
+      try { await api("/api/v1/admin/enforcement/policy/allowlist", { method: "PUT", body: { agentExceptions } }); notify("Allowlist saved."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not save allowlist.", "error"); }
+    });
+    $("#new-machine-token", body)?.addEventListener("click", () => {
+      openDialog({
+        title: "Create machine service token",
+        submitLabel: "Create token",
+        body: `<div class="field"><label for="mt-name">Name</label><input id="mt-name" name="name" type="text" maxlength="80" required placeholder="e.g. Partner monitor"><span class="hint">The token is shown once. Store it in a secret manager.</span></div>`,
+        onSubmit: async (form) => {
+          const name = String(new FormData(form).get("name") || "").trim();
+          if (!name) throw new Error("Name is required.");
+          const created = await api("/api/v1/admin/enforcement/machine-tokens", { method: "POST", body: { name } });
+          notify("Machine service token created.");
+          await handleRoute();
+          setTimeout(() => openDialog({
+            title: "Machine service token created",
+            body: `<div class="banner banner-warn"><strong>Copy this token now.</strong> It is shown once and cannot be recovered. Send it in the <code>X-Klyro-Service-Token</code> header.</div><div class="field"><span class="field-label">${esc(created.name)}</span><div class="copy-field"><code>${esc(created.token)}</code><button type="button" class="btn btn-sm btn-primary" id="copy-machine-token">Copy token</button></div></div>`,
+            onOpen(dialog) { $("#copy-machine-token", dialog)?.addEventListener("click", () => copyText(created.token)); },
+          }), 0);
+        },
+      });
+    });
+    $$("[data-token-revoke]", body).forEach((button) => button.addEventListener("click", async () => {
+      const ok = await confirmDialog({ title: "Revoke machine token?", message: "Revoke this token? The client is refused immediately. This cannot be undone.", confirmLabel: "Revoke token", danger: true });
+      if (!ok) return;
+      try { await api("/api/v1/admin/enforcement/machine-tokens/" + Number(button.dataset.tokenRevoke), { method: "DELETE" }); notify("Machine token revoked."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not revoke token.", "error"); }
+    }));
+  }
+
+  async function renderEnforcementActions(body) {
+    const params = new URLSearchParams(location.search);
+    const [data, waf] = await Promise.all([
+      api("/api/v1/admin/response-actions"),
+      api("/api/v1/admin/waf-integrations"),
+    ]);
+    if (!body.isConnected) return;
+    const context = { trigger: "", threshold: 80, label: "" };
+    if (params.get("from") === "detection") {
+      const parsed = parseInt(params.get("threshold") || "80", 10);
+      context.trigger = "high_risk_detection";
+      context.threshold = Math.max(1, Math.min(100, Number.isFinite(parsed) ? parsed : 80));
+      context.label = `Opened from detection #${params.get("detection_id") || "?"}. The trigger preselects High-risk detection with score threshold ${context.threshold}. Everything is editable before you save.`;
+    } else if (params.get("from") === "actor") {
+      context.trigger = "confirmed_rotating_actor";
+      context.label = `Opened from actor ${params.get("handle") || params.get("actor") || ""}. The trigger preselects A confirmed rotating actor, which is the one trigger safe for fingerprint blocking. Everything is editable before you save.`;
+    }
+    body.innerHTML = enforcementActionsHtml(data, context, data.plan);
+    const actions = Array.isArray(data.actions) ? data.actions : [];
+    const byId = new Map(actions.map((item) => [Number(item.id), item]));
+    const editorOptions = { context, wafConnected: Boolean(data.wafConnected), plan: data.plan };
+    $("#new-response-action", body)?.addEventListener("click", () => openResponseActionDialog(editorOptions));
+    $$("[data-action-op]", body).forEach((button) => button.addEventListener("click", async () => {
+      const action = byId.get(Number(button.dataset.id));
+      if (!action) return;
+      const op = button.dataset.actionOp;
+      if (op === "edit") { openResponseActionDialog(Object.assign({}, editorOptions, { action })); return; }
+      if (op === "toggle") {
+        try {
+          await api("/api/v1/admin/response-actions/" + action.id, { method: "PUT", body: { enabled: !action.enabled } });
+          notify(action.enabled ? "Response action disabled." : "Response action enabled.");
+          await handleRoute();
+        } catch (error) { notify(error.message || "Could not update response action.", "error"); }
+        return;
+      }
+      const ok = await confirmDialog({ title: "Delete response action?", message: `Delete "${action.name}"? The rule stops evaluating immediately.`, confirmLabel: "Delete action", danger: true });
+      if (!ok) return;
+      try { await api("/api/v1/admin/response-actions/" + action.id, { method: "DELETE" }); notify("Response action deleted."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not delete response action.", "error"); }
+    }));
+    if (params.get("new") === "1") {
+      const clean = new URLSearchParams(location.search);
+      clean.delete("new");
+      history.replaceState({}, "", location.pathname + (clean.toString() ? "?" + clean.toString() : ""));
+      setTimeout(() => { if (body.isConnected) openResponseActionDialog(editorOptions); }, 0);
+    }
+  }
+
+  function bindEnforcementSetup(body, data) {
+    const integrations = (data.waf && Array.isArray(data.waf.integrations)) ? data.waf.integrations : [];
+    const byId = new Map(integrations.map((item) => [Number(item.id), item]));
+    $$("[data-copy-value]", body).forEach((button) => button.addEventListener("click", () => copyText(button.dataset.copyValue)));
+    $("#new-waf-integration", body)?.addEventListener("click", () => openWafDialog(null));
+    $("#enf-plan-form", body)?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const plan = String(new FormData(event.currentTarget).get("plan") || "trial");
+      try { await api("/api/v1/admin/enforcement/plan", { method: "PUT", body: { plan } }); notify("Workspace plan saved."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not save plan.", "error"); }
+    });
+    $$("[data-waf-op]", body).forEach((button) => button.addEventListener("click", async () => {
+      const integration = byId.get(Number(button.dataset.id));
+      if (!integration) return;
+      const op = button.dataset.wafOp;
+      if (op === "edit") { openWafDialog(integration); return; }
+      if (op === "manage") { openWafBlocksDialog(integration); return; }
+      if (op === "test") {
+        try {
+          const result = await api("/api/v1/admin/waf-integrations/" + integration.id + "/test", { method: "POST", body: {} });
+          notify((result.test && result.test.detail) || "Test passed.");
+          await handleRoute();
+        } catch (error) { notify(error.message || "WAF test failed.", "error"); }
+        return;
+      }
+      if (op === "zone-check") {
+        try {
+          const result = await api("/api/v1/admin/waf-integrations/" + integration.id + "/zone-check", { method: "POST", body: {} });
+          showZoneCheckDialog(result);
+        } catch (error) { notify(error.message || "Zone check failed.", "error"); }
+        return;
+      }
+      const ok = await confirmDialog({ title: "Remove WAF integration?", message: `Remove "${integration.name}"? Its managed IP blocks and fingerprint rules are removed. Block actions need another connected WAF.`, confirmLabel: "Remove integration", danger: true });
+      if (!ok) return;
+      try { await api("/api/v1/admin/waf-integrations/" + integration.id, { method: "DELETE" }); notify("WAF integration removed."); await handleRoute(); }
+      catch (error) { notify(error.message || "Could not remove integration.", "error"); }
+    }));
+  }
+
+  async function renderEnforcementHistory(body) {
+    const params = new URLSearchParams(location.search);
+    const kindParam = params.get("kind") || "all";
+    const filters = {
+      kind: kindParam === "all" || HISTORY_KINDS.includes(kindParam) ? kindParam : "all",
+      period: ["24h", "7d", "30d"].includes(params.get("period")) ? params.get("period") : "30d",
+    };
+    const data = await api(`/api/v1/admin/enforcement/history?kind=${encodeURIComponent(filters.kind)}&period=${encodeURIComponent(filters.period)}&limit=100`);
+    if (!body.isConnected) return;
+    body.innerHTML = enforcementHistoryHtml(data, filters);
+    $("#enf-history-filters", body)?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const fd = new FormData(event.currentTarget);
+      const kind = String(fd.get("kind") || "all");
+      const period = String(fd.get("period") || "30d");
+      const query = new URLSearchParams();
+      if (kind !== "all") query.set("kind", kind);
+      if (period !== "30d") query.set("period", period);
+      const suffix = query.toString();
+      navigate("/admin/enforcement/history" + (suffix ? "?" + suffix : ""));
+    });
+    $$("[data-restore-audit]", body).forEach((button) => button.addEventListener("click", async () => {
+      const ok = await confirmDialog({
+        title: "Restore this configuration?",
+        message: "Restore the mode, scoped routes with their trust grades, and the verified crawler allowlist from before this change? Signing keys, machine credentials, WAF connections, and the deny-list are not restored. Restoring is itself undoable.",
+        confirmLabel: "Restore configuration",
+      });
+      if (!ok) return;
+      try {
+        await api("/api/v1/admin/enforcement/history/" + Number(button.dataset.restoreAudit) + "/restore", { method: "POST", body: {} });
+        notify("Configuration restored.");
+        await handleRoute();
+      } catch (error) { notify(error.message || "Could not restore configuration.", "error"); }
+    }));
+  }
+
+  function actorBadge(actor) {
+    if (actor.kind === "verified_agent") return badgeHtml("Verified agent", "badge-info");
+    if (actor.armed) return badgeHtml("Armed", "badge-danger");
+    if (actor.ready) return badgeHtml("Ready to arm", "badge-warn");
+    if (actor.confirmedRotating) return badgeHtml("Rotating", "badge-warn");
+    return badgeHtml("Observed", "");
+  }
+
+  async function renderActors(view, route, seq) {
+    const params = new URLSearchParams(location.search);
+    const slices = [["all", "All"], ["returning", "Returning"], ["rotating", "Rotating"], ["ready", "Ready"], ["armed", "Armed"]];
+    const slice = slices.some(([key]) => key === params.get("slice")) ? params.get("slice") : "all";
+    view.innerHTML = pageHead("Actors", "Persistent identities for automated clients, correlated across detections and IP addresses. Actors confirmed rotating are the trigger for actor-level enforcement.", `<button type="button" class="btn btn-ghost" id="refresh-actors">Refresh</button>`) +
+      `<div id="actors-list"><div class="empty">Loading actors…</div></div>`;
+    $("#refresh-actors", view)?.addEventListener("click", () => handleRoute());
+    const list = $("#actors-list", view);
+    try {
+      const data = await api("/api/v1/admin/actors?slice=" + encodeURIComponent(slice) + "&limit=100");
+      if (!isCurrent(seq) || !$("#actors-list", view)) return;
+      const counts = data.counts || {};
+      const actors = Array.isArray(data.actors) ? data.actors : [];
+      list.innerHTML = `
+        ${bannerHtml("An actor is a <strong>confirmed rotating actor</strong> when it is seen from 5 or more distinct addresses and at least half of its requests were judged automated or hostile. Verified agents are never offered for enforcement.", "info")}
+        <div class="tiles">
+          ${tile("All actors", fmtNumber(counts.all), fmtNumber(data.totalActors) + " tracked")}
+          ${tile("Returning", fmtNumber(counts.returning), "Seen more than once")}
+          ${tile("Rotating", fmtNumber(counts.rotating), "Confirmed rotating")}
+          ${tile("Ready", fmtNumber(counts.ready), "Aggregate threat 60 or higher")}
+          ${tile("Armed", fmtNumber(counts.armed), "Composite rule active")}
+        </div>
+        <form class="toolbar" id="actor-slice-form" role="search" aria-label="Filter actors">
+          <div class="field narrow"><label for="actor-slice">Show</label><select id="actor-slice" name="slice">${options(slices, slice)}</select></div>
+          <div class="toolbar-actions"><button type="submit" class="btn btn-sm">Apply</button></div>
+        </form>
+        <section class="card" aria-labelledby="actors-table-title">
+          <div class="subhead"><h2 id="actors-table-title">Actors</h2><span class="muted small">${fmtNumber(actors.length)} shown</span></div>
+          ${tableHtml([
+            { key: "actor", label: "Actor" }, { key: "status", label: "Status" }, { key: "threat", label: "Aggregate threat" },
+            { key: "addresses", label: "Addresses" }, { key: "detections", label: "Detections" },
+            { key: "lastSeen", label: "Last seen" }, { key: "open", label: "Open" },
+          ], actors.map((actor) => ({
+            actor: `<span class="cell-main">${esc(actor.handle)}</span><span class="sub"><code>${esc(String(actor.id || "").slice(0, 12))}</code> · ${esc(actor.kind === "verified_agent" ? "Verified agent" : "Fingerprint")}</span>`,
+            status: actorBadge(actor),
+            threat: fmtNumber(actor.aggregateThreat),
+            addresses: fmtNumber(actor.distinctIpCount),
+            detections: fmtNumber(actor.detectionCount),
+            lastSeen: fmtDate(actor.lastSeenAt),
+            open: `<a class="btn btn-sm" href="/admin/actors/${encodeURIComponent(actor.id)}" data-link>Open</a>`,
+          })), "Actors", slice === "all" ? "No actors recorded yet." : "No actors matched this slice.")}
+        </section>`;
+      $("#actor-slice-form", list)?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const next = String(new FormData(event.currentTarget).get("slice") || "all");
+        navigate("/admin/actors" + (next === "all" ? "" : "?slice=" + encodeURIComponent(next)));
+      });
+    } catch (error) {
+      if (isCurrent(seq) && $("#actors-list", view)) list.innerHTML = `<div class="banner banner-danger" role="alert">${esc(error.message)}</div>`;
+    }
+  }
+
+  async function renderActor(view, route, seq) {
+    let actor;
+    try {
+      actor = await api("/api/v1/admin/actors/" + encodeURIComponent(route.id));
+    } catch (error) {
+      if (!isCurrent(seq)) return;
+      view.innerHTML = pageHead("Actor", "That actor could not be loaded.") + `<div class="banner banner-danger" role="alert">${esc(error.message || "Actor not found.")}</div><a class="btn btn-primary" href="/admin/actors" data-link>Back to actors</a>`;
+      return;
+    }
+    if (!isCurrent(seq)) return;
+    const respondUrl = enforcementPageUrl("actions", { new: "1", from: "actor", actor: actor.id, handle: actor.handle });
+    const footprint = Array.isArray(actor.ipFootprint) ? actor.ipFootprint : [];
+    const agents = Array.isArray(actor.userAgents) ? actor.userAgents : [];
+    const recent = Array.isArray(actor.recentDetections) ? actor.recentDetections : [];
+    view.innerHTML = pageHead("Actor " + actor.handle, "One adversary with one history across detections and IP addresses.",
+      `<a class="btn btn-ghost" href="/admin/actors" data-link>Back to actors</a><a class="btn btn-primary" href="${esc(respondUrl)}" data-link>Respond to actors like this</a>`) +
+      `${actor.kind === "verified_agent" ? bannerHtml("This is a verified agent. Verified agents are never offered for enforcement, and their many addresses are infrastructure, not rotation.", "info") : ""}
+       ${bannerHtml(`<strong>Fingerprint ${esc(actor.ja4 || actor.fingerprint || "—")}</strong> · ${esc(actor.confirmedRotating ? "Confirmed rotating actor" : "Not confirmed rotating")} · Enforcement state: <strong>${esc((actor.enforcement && actor.enforcement.state) || "observed")}</strong>`, actor.ready ? "warn" : "info")}
+       <div class="tiles">
+         ${tile("Aggregate threat", fmtNumber(actor.aggregateThreat), "Peak " + fmtNumber(actor.peakThreat))}
+         ${tile("Detections", fmtNumber(actor.detectionCount), fmtNumber(actor.automatedCount) + " automated")}
+         ${tile("Distinct addresses", fmtNumber(actor.distinctIpCount), "Across all detections")}
+         ${tile("Automated share", Math.round(Number(actor.automatedRatio || 0) * 100) + "%", "At least half must be automated to rotate")}
+       </div>
+       <div class="grid-2">
+         <section class="card" aria-labelledby="actor-detail-title">
+           <h2 id="actor-detail-title">Actor detail</h2>
+           <dl class="dl">
+             <dt>Handle</dt><dd>${esc(actor.handle)}</dd>
+             <dt>Actor ID</dt><dd><code>${esc(actor.id)}</code></dd>
+             <dt>Kind</dt><dd>${esc(actor.kind === "verified_agent" ? "Verified agent" : "Fingerprint")}</dd>
+             <dt>State</dt><dd>${actorBadge(actor)}</dd>
+             <dt>Fingerprint (JA4)</dt><dd><code class="wrap-anywhere">${esc(actor.ja4 || actor.fingerprint || "—")}</code></dd>
+             <dt>Dominant network</dt><dd>${actor.network ? `<code>${esc(actor.network)}</code>` : "—"}</dd>
+             <dt>First seen</dt><dd>${fmtDate(actor.firstSeenAt)}</dd>
+             <dt>Last seen</dt><dd>${fmtDate(actor.lastSeenAt)}</dd>
+             <dt>Enforcement</dt><dd>${esc((actor.enforcement && actor.enforcement.state) || "observed")}${actor.enforcement && actor.enforcement.armed ? " (blocking rule active)" : ""}</dd>
+           </dl>
+         </section>
+         <section class="card" aria-labelledby="actor-agents-title">
+           <h2 id="actor-agents-title">User agents</h2>
+           ${tableHtml([{ key: "agent", label: "User agent" }, { key: "requests", label: "Requests" }], agents.map((item) => ({ agent: `<span class="wrap-anywhere">${esc(item.userAgent || "—")}</span>`, requests: fmtNumber(item.requests) })), "User agents", "No user agents recorded.")}
+         </section>
+       </div>
+       <section class="card" aria-labelledby="actor-footprint-title">
+         <h2 id="actor-footprint-title">Cross-IP footprint</h2>
+         ${tableHtml([{ key: "ip", label: "Keyed IP hash" }, { key: "requests", label: "Requests" }], footprint.map((item) => ({ ip: `<code class="wrap-anywhere">${esc(item.ipHash || "—")}</code>`, requests: fmtNumber(item.requests) })), "Cross-IP footprint", "No keyed addresses recorded.")}
+       </section>
+       <section class="card" aria-labelledby="actor-recent-title">
+         <h2 id="actor-recent-title">Recent detections</h2>
+         ${tableHtml([{ key: "time", label: "Time" }, { key: "source", label: "Source" }, { key: "method", label: "Method" }, { key: "path", label: "Path" }, { key: "score", label: "Score" }, { key: "client", label: "Client" }], recent.map((item) => ({
+           time: fmtDate(item.createdAt),
+           source: esc(item.source || "—"),
+           method: `<code>${esc(item.method || "—")}</code>`,
+           path: `<code class="wrap-anywhere">${esc(item.path || "—")}</code>`,
+           score: fmtNumber(item.score),
+           client: `${item.ipHash ? `<span class="mono">${esc(String(item.ipHash).slice(0, 12))}</span>` : ""}<span class="sub wrap-anywhere">${esc(item.userAgent || "")}</span>`,
+         })), "Recent detections", "No recent detections.")}
+       </section>`;
+  }
+
 
   // ---------- Custom domains ----------
 

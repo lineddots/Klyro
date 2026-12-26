@@ -10,6 +10,9 @@ Klyro backend and admin console; they do not describe WebDecoy code or services.
 - [AI detections](ai-detections.md): AI scraper registry and scoring, browser
   plugin flags, vision and form analysis, named agents, LLM referrals, likely
   referral estimates, traffic comparison, and AI report APIs.
+- [Response actions and enforcement](response-actions.md): triggers, actions,
+  safety defaults, webhook payloads and signatures, WAF integrations, actors,
+  clearance policy, history restore, and API routes.
 - [API keys](api-keys.md): scopes, property binding, key lifecycle, and every
   key-authenticated API route.
 - [README: decoy hosting, delivery receipts, and privacy](../README.md#decoy-links-and-endpoint-decoys):

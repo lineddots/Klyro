@@ -27,10 +27,11 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
 - Klyro-owned AI detections: a server-side AI scraper registry with category scores and confidence, named AI browser plugin flags, AI agent name marks, Vision AI click and form analysis, LLM referral attribution with likely referral estimates, AI traffic comparison, and `/admin/ai-detections` reports
+- Klyro-owned response actions and enforcement: rotating-actor, high-risk, and any-detection triggers; WAF block, signed webhook, and email actions; withheld automatic blocks; Monitor/Enforce modes; Cloudflare composite signatures; actors, clearance policy, machine tokens, WAF integration ledger, history restore, and `/admin/enforcement` pages
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
 - Klyro-owned decoys: hidden honeypot links and API endpoint decoys on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), per-method access rules, request-body capture with attack signatures and MITRE ATT&CK hints, click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
-- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, and AI detections reports
+- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, AI detections reports, and enforcement and actor views
 - Scoped Klyro API keys with `detections:read`, `detections:write`, `domains:read`, `domains:write`, `decoy-delivery:write`, and `automation:read`: optional or required property binding, one-time key reveal, expiry, revocation, last-used tracking, key validation, and key-authenticated detection reads, sensor submission, custom domain management, and an Automation Read API
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
@@ -231,6 +232,7 @@ release branch with pull requests and the validation check.
 | Crash reports | `POST /api/v1/crash-reports`, `GET /api/v1/admin/crash-reports` |
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
 | AI detections | `GET /api/v1/admin/ai/summary`, `GET /api/v1/admin/ai/scrapers`, `GET /api/v1/admin/ai/referrals`, `GET /api/v1/admin/ai/traffic`, `GET /api/v1/admin/ai/detections` |
+| Enforcement and response actions | `GET /api/v1/admin/enforcement`, `GET/PUT/POST/PATCH /api/v1/admin/enforcement/mode`, `PUT /api/v1/admin/enforcement/plan`, `GET /api/v1/admin/enforcement/setup`, `GET /api/v1/admin/enforcement/policy`, `PUT/POST /api/v1/admin/enforcement/policy/allowlist`, `POST /api/v1/admin/enforcement/routes`, `PUT/PATCH/DELETE /api/v1/admin/enforcement/routes/:id`, `POST /api/v1/admin/enforcement/machine-tokens`, `DELETE /api/v1/admin/enforcement/machine-tokens/:id`, `GET /api/v1/admin/enforcement/history`, `POST /api/v1/admin/enforcement/history/:id/restore`, `GET/POST /api/v1/admin/response-actions`, `GET/PUT/PATCH/DELETE /api/v1/admin/response-actions/:id`, `GET /api/v1/admin/response-actions/runs`, `GET/POST /api/v1/admin/waf-integrations`, `PUT/PATCH/DELETE /api/v1/admin/waf-integrations/:id`, `POST /api/v1/admin/waf-integrations/:id/test`, `POST /api/v1/admin/waf-integrations/:id/zone-check`, `GET/POST /api/v1/admin/waf-integrations/:id/blocks`, `GET /api/v1/admin/waf-blocks`, `DELETE /api/v1/admin/waf-blocks/:id`, `GET /api/v1/admin/actors`, `GET /api/v1/admin/actors/:id` |
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
 | Admin console | `GET /admin`, `GET /admin/*` (static admin console; signs in through the session API) |
@@ -455,6 +457,21 @@ database, and admins read it through the `/api/v1/admin/bot/*` and
 `/api/v1/admin/ai/*` endpoints and the `/admin/ai-detections` page. See
 [AI detections](docs/ai-detections.md) for all flags, scores, and filters. Add
 this collection to your privacy notice.
+
+The enforcement loop turns detections into actions. Response Actions use a
+confirmed rotating actor, a high-risk detection (default threshold 80), or any
+detection as the trigger. An action can block the actor at the WAF, block IP
+addresses, send an `https://` webhook signed with HMAC-SHA256, or email your
+team. Automatic WAF blocks are recorded as withheld until the scorer is
+calibrated. In Monitor mode nothing is pushed. In Enforce mode, Cloudflare
+composite signatures deploy only for ready rotating actors on a Cloudflare
+integration with Bot Management and a dominant network, on a paid plan or
+active trial. Admins manage this in `/admin/enforcement` and `/admin/actors`
+and through `/api/v1/admin/enforcement`, `/api/v1/admin/response-actions`,
+`/api/v1/admin/waf-integrations`, and `/api/v1/admin/actors`. Klyro stores keyed
+IP hashes, not raw IP addresses, and keeps WAF changes in its own ledger. See
+[Response actions and enforcement](docs/response-actions.md) for triggers,
+payloads, policy, history restore, and all limits.
 
 The edge sensor runs inside the backend before normal routing on every website
 request, except `/api/*`, `/health`, and the excluded static prefixes. It flags
@@ -834,6 +851,7 @@ accessibility notes.
 - [Admin web console](docs/admin-dashboard.md)
 - [Endpoint decoys](docs/endpoint-decoys.md)
 - [AI detections](docs/ai-detections.md)
+- [Response actions and enforcement](docs/response-actions.md)
 - [API keys](docs/api-keys.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

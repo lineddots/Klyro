@@ -23,6 +23,14 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/edge` | Edge sensor summary, settings, and recent requests |
 | `/admin/bot` | Bot detection summary, detections, and heartbeats |
 | `/admin/ai-detections` | AI scrapers, browser plugins, agents, vision AI, LLM referrals, traffic compare, and AI detections |
+| `/admin/enforcement` | Enforcement overview |
+| `/admin/enforcement/policy` | Token-enforced routes, allowlist, and machine tokens |
+| `/admin/enforcement/actions` | Response Actions list and editor |
+| `/admin/enforcement/setup` | WAF integrations, clearance setup, edge validator, and plan |
+| `/admin/enforcement/history` | Enforcement change history and restore |
+| `/admin/response-actions` | Forwards to `/admin/enforcement/actions` |
+| `/admin/actors` | Actors list with slices and counts |
+| `/admin/actors/:id` | Actor detail and response shortcut |
 | `/admin/settings/custom-domains` | Custom domains and DNS records |
 | `/admin/settings/api-keys` | API keys and scope selection |
 | `/admin/settings/properties` | Properties |
@@ -215,6 +223,37 @@ compare, and Detections. The current tab and period (`24h`, `7d`, `30d`, or
 
 See [AI detections](ai-detections.md) for flags, scores, fields, and API
 filters.
+
+## Enforcement
+
+The Enforcement page at `/admin/enforcement` has tabs for Overview, Policy,
+Actions, Setup, and History. The old query links are forwarded: `?tab=rules`
+goes to Policy, `?tab=activity` to Overview, `?tab=integrations` to Setup, and
+`?tab=approval` to Actions.
+
+- **Overview** sets Monitor or Enforce mode, shows tiles, readiness checks,
+  Cloudflare status, composite signatures, and the decision queue.
+- **Policy** adds, changes, and deletes token-enforced routes with a minimum
+  trust grade, lists unscoped paths, edits the verified crawler allowlist, and
+  creates or revokes machine service tokens. New tokens are shown once.
+- **Actions** lists Response Actions, toggles them, deletes them, and opens the
+  editor. The editor disables actions that do not fit the chosen trigger or a
+  missing WAF. The webhook signing secret is shown once after save.
+- **Setup** adds, edits, tests, and removes AWS WAF or Cloudflare integrations,
+  runs the Cloudflare zone check, blocks or removes manual IP addresses, shows
+  clearance token details and edge validator status, and changes the workspace
+  plan.
+- **History** filters changes by kind and period and restores a stored policy
+  snapshot. Restore can be undone from the new history entry.
+
+The Actors page at `/admin/actors` lists actors with slices for all, returning,
+rotating, ready, and armed. The actor detail page shows the cross-IP footprint,
+user agents, recent detections, and a **Respond to actors like this** button.
+The detection dialog has a **Respond to detections like this** button that
+opens the action editor with the trigger and score threshold preselected.
+
+See [Response actions and enforcement](response-actions.md) for rules, limits,
+and API routes.
 
 ## Custom domains
 
