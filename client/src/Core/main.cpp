@@ -556,6 +556,9 @@ static int RunApp()
     nlohmann::json pageModerationActions = nlohmann::json::array();
     std::string messageInput;
     std::string friendSearch;
+    std::string discoverSearch;
+    std::string discoverGenre = "All";
+    int discoverSort = 0;
     std::string groupNameInput;
     std::string groupDescriptionInput;
     std::string gameNameInput;
@@ -2321,6 +2324,7 @@ static int RunApp()
                 {
                 case 0: field = &messageInput; break;
                 case 1: field = &friendSearch; break;
+                case 9: field = &discoverSearch; break;
                 case 2: field = &groupNameInput; break;
                 case 3: field = &groupDescriptionInput; break;
                 case 4: field = &gameNameInput; break;
@@ -2343,7 +2347,8 @@ static int RunApp()
                                              pageTextField == 3 || pageTextField == 5 ? 2000 :
                                              pageTextField == 6 ? 80 :
                                              pageTextField == 7 ? 16384 :
-                                             pageTextField == 8 ? 400 : 0;
+                                             pageTextField == 8 ? 400 :
+                                             pageTextField == 9 ? 64 : 0;
                     if (field->size() > maxLength)
                         field->resize(maxLength);
                 }
@@ -2372,6 +2377,7 @@ static int RunApp()
                 {
                 case 0: field = &messageInput; break;
                 case 1: field = &friendSearch; break;
+                case 9: field = &discoverSearch; break;
                 case 2: field = &groupNameInput; break;
                 case 3: field = &groupDescriptionInput; break;
                 case 4: field = &gameNameInput; break;
@@ -2861,6 +2867,18 @@ static int RunApp()
         const float coinButtonWidth = hud.TextWidth(coinText, 14.0f * ui) + 62.0f * ui;
         const float coinButtonX = notificationButtonX - 10.0f * ui - coinButtonWidth;
         const float discoverTitleY = topbarHeight + 20.0f * ui;
+        const float discoverControlsY = discoverTitleY - 5.0f * ui;
+        const float discoverControlsH = 32.0f * ui;
+        const float discoverSortTotal = 228.0f * ui;
+        const float discoverSortX = cardStartX + contentWidth - discoverSortTotal;
+        const float discoverGenreW = 160.0f * ui;
+        const float discoverGenreX = discoverSortX - 10.0f * ui - discoverGenreW;
+        const float discoverSearchW = std::clamp(
+            contentWidth - 528.0f * ui, 110.0f * ui, 170.0f * ui);
+        const float discoverSearchX = discoverGenreX - 10.0f * ui - discoverSearchW;
+        const float discoverSortOffsets[3] = {0.0f, 80.0f * ui, 142.0f * ui};
+        const float discoverSortWidths[3] = {74.0f * ui, 56.0f * ui, 86.0f * ui};
+        const char* discoverSortLabels[3] = {"Popular", "New", "Top rated"};
         const float discoverHeroY = discoverTitleY + 50.0f * ui;
         const float discoverHeroHeight = 170.0f * ui;
         const float discoverHeroArtSize = discoverHeroHeight - 24.0f * ui;
@@ -2939,21 +2957,63 @@ static int RunApp()
             glm::vec3(0.62f, 0.42f, 0.78f),
             glm::vec3(0.36f, 0.78f, 0.58f),
         };
+        auto lowerAscii = [](std::string text)
+        {
+            for (char& ch : text)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            return text;
+        };
+        std::vector<std::string> discoverGenres{"All"};
+        for (const auto& game : api.Games())
+        {
+            if (!game.genre.empty() && game.genre != "All" &&
+                std::find(discoverGenres.begin() + 1, discoverGenres.end(), game.genre) ==
+                    discoverGenres.end())
+                discoverGenres.push_back(game.genre);
+        }
+        std::sort(discoverGenres.begin() + 1, discoverGenres.end());
+        if (std::find(discoverGenres.begin(), discoverGenres.end(), discoverGenre) ==
+            discoverGenres.end())
+            discoverGenre = "All";
+        const std::string discoverSearchLower = lowerAscii(discoverSearch);
         std::vector<const KlyroGame*> dashboardGames;
         long long dashboardTotalPlayers = 0;
         for (const auto& game : api.Games())
         {
-            dashboardGames.push_back(&game);
             dashboardTotalPlayers += std::max(0LL, game.playing);
+            if (discoverGenre != "All" && game.genre != discoverGenre)
+                continue;
+            if (!discoverSearchLower.empty() &&
+                lowerAscii(game.name).find(discoverSearchLower) == std::string::npos)
+                continue;
+            dashboardGames.push_back(&game);
         }
         std::stable_sort(
             dashboardGames.begin(), dashboardGames.end(),
-            [](const KlyroGame* lhs, const KlyroGame* rhs)
+            [&](const KlyroGame* lhs, const KlyroGame* rhs)
             {
+                if (discoverSort == 1)
+                {
+                    if (lhs->createdAt != rhs->createdAt)
+                        return lhs->createdAt > rhs->createdAt;
+                    return lhs->id > rhs->id;
+                }
+                if (discoverSort == 2)
+                {
+                    if (lhs->averageRating != rhs->averageRating)
+                        return lhs->averageRating > rhs->averageRating;
+                    if (lhs->ratingCount != rhs->ratingCount)
+                        return lhs->ratingCount > rhs->ratingCount;
+                }
                 if (lhs->visits != rhs->visits)
                     return lhs->visits > rhs->visits;
                 return lhs->name < rhs->name;
             });
+        const bool discoverHasFilter =
+            !discoverSearch.empty() || discoverGenre != "All";
 
 #ifdef KLYRO_HAS_ULTIMATE_ANTICHEAT
         if (showDeviceConsent && mousePressed)
@@ -3944,35 +4004,83 @@ static int RunApp()
             if (activePage == 0)
             {
                 long long clickedGameId = 0;
-                if (!dashboardGames.empty() &&
-                    mousePosition.x >= discoverHeroPlayX &&
-                    mousePosition.x <= discoverHeroPlayX + discoverHeroPlayW &&
-                    mousePosition.y >= discoverHeroPlayY &&
-                    mousePosition.y <= discoverHeroPlayY + discoverHeroPlayH)
+                bool discoverControlClicked = false;
+                const bool inDiscoverControls =
+                    mousePosition.y >= discoverControlsY &&
+                    mousePosition.y <= discoverControlsY + discoverControlsH;
+                if (inDiscoverControls &&
+                    mousePosition.x >= discoverSearchX &&
+                    mousePosition.x <= discoverSearchX + discoverSearchW)
                 {
-                    clickedGameId = dashboardGames.front()->id;
+                    pageTextField = 9;
+                    discoverControlClicked = true;
                 }
-                else
+                else if (inDiscoverControls &&
+                         mousePosition.x >= discoverGenreX &&
+                         mousePosition.x <= discoverGenreX + discoverGenreW)
                 {
-                    const size_t visibleCount = std::min(
-                        static_cast<size_t>(discoverCapacity), dashboardGames.size());
-                    for (size_t i = 0; i < visibleCount; ++i)
+                    pageTextField = -1;
+                    size_t nextGenre = 0;
+                    for (size_t i = 0; i < discoverGenres.size(); ++i)
                     {
-                        const int column = static_cast<int>(i) % discoverColumns;
-                        const int row = static_cast<int>(i) / discoverColumns;
-                        const float x = cardStartX +
-                            static_cast<float>(column) * (discoverCardWidth + discoverGap);
-                        const float y = discoverGridY +
-                            static_cast<float>(row) * (discoverCardHeight + discoverGap);
-                        if (mousePosition.x >= x &&
-                            mousePosition.x <= x + discoverCardWidth &&
-                            mousePosition.y >= y &&
-                            mousePosition.y <= y + discoverCardHeight)
+                        if (discoverGenres[i] == discoverGenre)
                         {
-                            clickedGameId = dashboardGames[i]->id;
+                            nextGenre = (i + 1) % discoverGenres.size();
                             break;
                         }
                     }
+                    discoverGenre = discoverGenres[nextGenre];
+                    discoverControlClicked = true;
+                }
+                else if (inDiscoverControls)
+                {
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const float sortButtonX = discoverSortX + discoverSortOffsets[i];
+                        if (mousePosition.x >= sortButtonX &&
+                            mousePosition.x <= sortButtonX + discoverSortWidths[i])
+                        {
+                            discoverSort = i;
+                            pageTextField = -1;
+                            discoverControlClicked = true;
+                            break;
+                        }
+                    }
+                }
+                if (!discoverControlClicked)
+                {
+                    if (!dashboardGames.empty() &&
+                        mousePosition.x >= discoverHeroPlayX &&
+                        mousePosition.x <= discoverHeroPlayX + discoverHeroPlayW &&
+                        mousePosition.y >= discoverHeroPlayY &&
+                        mousePosition.y <= discoverHeroPlayY + discoverHeroPlayH)
+                    {
+                        clickedGameId = dashboardGames.front()->id;
+                    }
+                    else
+                    {
+                        const size_t visibleCount = std::min(
+                            static_cast<size_t>(discoverCapacity), dashboardGames.size());
+                        for (size_t i = 0; i < visibleCount; ++i)
+                        {
+                            const int column = static_cast<int>(i) % discoverColumns;
+                            const int row = static_cast<int>(i) / discoverColumns;
+                            const float x = cardStartX +
+                                static_cast<float>(column) * (discoverCardWidth + discoverGap);
+                            const float y = discoverGridY +
+                                static_cast<float>(row) * (discoverCardHeight + discoverGap);
+                            if (mousePosition.x >= x &&
+                                mousePosition.x <= x + discoverCardWidth &&
+                                mousePosition.y >= y &&
+                                mousePosition.y <= y + discoverCardHeight)
+                            {
+                                clickedGameId = dashboardGames[i]->id;
+                                break;
+                            }
+                        }
+                    }
+                    if (clickedGameId <= 0)
+                        pageTextField = -1;
                 }
                 if (clickedGameId > 0)
                 {
@@ -5219,9 +5327,53 @@ static int RunApp()
                              22.0f * ui, ui::text);
                 const std::string onlineText =
                     formatCount(dashboardTotalPlayers) + " players in games right now";
-                hud.DrawText(onlineText,
-                             cardStartX + 126.0f * ui, discoverTitleY + 8.0f * ui,
-                             12.0f * ui, ui::muted);
+                const float onlineX = cardStartX + 126.0f * ui;
+                if (onlineX + hud.TextWidth(onlineText, 12.0f * ui) + 12.0f * ui <=
+                    discoverSearchX)
+                    hud.DrawText(onlineText, onlineX, discoverTitleY + 8.0f * ui,
+                                 12.0f * ui, ui::muted);
+
+                // ---- Search, genre, and sort controls ----
+                const bool searchFocused = pageTextField == 9;
+                if (searchFocused)
+                    hud.Rect(discoverSearchX - 3.0f * ui, discoverControlsY - 3.0f * ui,
+                             discoverSearchW + 6.0f * ui, discoverControlsH + 6.0f * ui,
+                             ui::accent, 0.22f, 11.0f * ui);
+                hud.Rect(discoverSearchX, discoverControlsY, discoverSearchW,
+                         discoverControlsH, searchFocused ? ui::accent : ui::border,
+                         1.0f, 8.0f * ui);
+                hud.Rect(discoverSearchX + 1.0f, discoverControlsY + 1.0f,
+                         discoverSearchW - 2.0f * ui, discoverControlsH - 2.0f * ui,
+                         ui::field, 1.0f, 7.0f * ui);
+                ui::DrawIcon(hud, ui::Icon::Search, discoverSearchX + 18.0f * ui,
+                             discoverControlsY + discoverControlsH * 0.5f,
+                             13.0f * ui, ui::muted, ui::field);
+                if (discoverSearch.empty())
+                    hud.DrawText("Search games", discoverSearchX + 32.0f * ui,
+                                 discoverControlsY + (discoverControlsH - 13.0f * ui) * 0.5f,
+                                 13.0f * ui, ui::muted);
+                else
+                    hud.DrawText(fitText(discoverSearch, 13.0f * ui,
+                                         discoverSearchW - 44.0f * ui),
+                                 discoverSearchX + 32.0f * ui,
+                                 discoverControlsY + (discoverControlsH - 13.0f * ui) * 0.5f,
+                                 13.0f * ui, ui::text);
+                const std::string genreLabel = fitText("Genre: " + discoverGenre,
+                    12.0f * ui, discoverGenreW - 18.0f * ui);
+                ui::Button(hud, discoverGenreX, discoverControlsY, discoverGenreW,
+                           discoverControlsH, genreLabel,
+                           ui::Hot(mousePosition, discoverGenreX, discoverControlsY,
+                                   discoverGenreW, discoverControlsH),
+                           ui::Tone::Normal, discoverGenre != "All", 12.0f * ui, 8.0f * ui);
+                for (int i = 0; i < 3; ++i)
+                {
+                    const float sortButtonX = discoverSortX + discoverSortOffsets[i];
+                    ui::Button(hud, sortButtonX, discoverControlsY,
+                               discoverSortWidths[i], discoverControlsH, discoverSortLabels[i],
+                               ui::Hot(mousePosition, sortButtonX, discoverControlsY,
+                                       discoverSortWidths[i], discoverControlsH),
+                               ui::Tone::Normal, discoverSort == i, 11.5f * ui, 8.0f * ui);
+                }
 
                 // ---- Featured game hero ----
                 if (!dashboardGames.empty())
@@ -5252,7 +5404,8 @@ static int RunApp()
 
                     const float heroTextWidth = std::max(160.0f * ui,
                         discoverHeroArtX - cardStartX - 48.0f * ui);
-                    ui::Badge(hud, "Featured", cardStartX + 24.0f * ui,
+                    ui::Badge(hud, discoverHasFilter ? "Top result" : "Featured",
+                              cardStartX + 24.0f * ui,
                               discoverHeroY + 16.0f * ui, ui::gold, ui::ink,
                               10.0f * ui, 20.0f * ui, 9.0f * ui);
                     hud.DrawText(fitText(hero.name, 22.0f * ui, heroTextWidth),
@@ -5299,18 +5452,23 @@ static int RunApp()
                 {
                     ui::Card(hud, cardStartX, discoverHeroY, contentWidth,
                              discoverHeroHeight, ui::surface, 16.0f * ui);
-                    const std::string emptyText = gameCatalogError.empty()
-                        ? std::string("No games are published yet.")
-                        : "Catalog could not be loaded: " +
+                    const std::string emptyText = !gameCatalogError.empty()
+                        ? "Catalog could not be loaded: " +
                               fitText(gameCatalogError, 14.0f * ui,
-                                      contentWidth - 48.0f * ui);
+                                      contentWidth - 48.0f * ui)
+                        : discoverHasFilter
+                            ? std::string("No games match your search.")
+                            : std::string("No games are published yet.");
                     hud.DrawText(emptyText, cardStartX + 24.0f * ui,
                                  discoverHeroY + 84.0f * ui, 14.0f * ui,
                                  gameCatalogError.empty() ? ui::muted : ui::danger);
                 }
 
                 // ---- Game grid ----
-                hud.DrawText("Recommended for you", cardStartX,
+                const std::string gridTitle = discoverHasFilter
+                    ? "Results (" + std::to_string(dashboardGames.size()) + ")"
+                    : std::string("Recommended for you");
+                hud.DrawText(gridTitle, cardStartX,
                              discoverGridY - 30.0f * ui, 16.0f * ui, ui::text);
                 if (dashboardGames.size() > static_cast<size_t>(discoverCapacity))
                 {

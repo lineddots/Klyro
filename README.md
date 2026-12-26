@@ -19,7 +19,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - OpenGL 3D desktop client with first-person controls
 - Integrated Studio editor for scene parts, transforms, local/cloud projects, and play-testing
 - KlyroScript, a bounded Lua-inspired language for building and changing scene parts
-- Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, and click-to-launch games
+- Roblox-style Klyro homepage with navigation, sidebar, recommended game cards, search, genre filter, Popular/New/Top rated sorting, and click-to-launch games
 - Five-point game ratings, favorites, and report buttons on dashboard game rows, plus player and game reports for moderator review
 - Interactive desktop pages for messaging, friends, avatar colors, inventory and groups
 - Account system with login, signup, logout, profile, inventory, friends, groups, messages, economy, and game discovery API support
