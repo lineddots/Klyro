@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -60,16 +61,24 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         else:
             raise RuntimeError("Backend did not become healthy")
 
-        with urllib.request.urlopen(base + "/", timeout=3) as response:
-            page = response.read().decode()
-            assert response.headers.get_content_type() == "text/html", response.headers
-            assert "<title>Klyro | Play and create worlds</title>" in page
+        bot_script_tag = '<script async src="/bot-detection.js"></script>'
+        for page_path, page_title in (
+            ("/", "Klyro | Play and create worlds"),
+            ("/compare", "Roblox vs Klyro | Feature comparison"),
+        ):
+            with urllib.request.urlopen(base + page_path, timeout=3) as response:
+                page = response.read().decode()
+                assert response.headers.get_content_type() == "text/html", response.headers
+                assert "<title>" + page_title + "</title>" in page
+                assert page.count(bot_script_tag) == 1, page_path
+                assert page.index(bot_script_tag) < page.index("</head>"), page_path
+                if page_path == "/compare":
+                    assert "Klyro today" in page
 
-        with urllib.request.urlopen(base + "/compare", timeout=3) as response:
-            page = response.read().decode()
-            assert response.headers.get_content_type() == "text/html", response.headers
-            assert "<title>Roblox vs Klyro | Feature comparison</title>" in page
-            assert "Klyro today" in page
+        with urllib.request.urlopen(base + "/bot-detection.js", timeout=3) as response:
+            script = response.read().decode()
+            assert response.headers.get_content_type() == "text/javascript", response.headers
+            assert "Klyro Bot Detection" in script
 
         for username in ("first_player", "second_player"):
             status, _ = request(
@@ -88,6 +97,85 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             assert status == 200 and payload.get("token"), (status, payload)
             tokens.append(payload["token"])
             user_ids.append(payload["id"])
+
+        bot_session = "smokeBotSession0001"
+        status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[0])
+        assert status == 403, (status, payload)
+
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": bot_session,
+            "page": "/",
+            "referrerOrigin": "https://chatgpt.com",
+            "landingPath": "/?utm_source=chatgpt",
+        })
+        assert status == 200 and payload.get("aiPlatform") == "ChatGPT", (status, payload)
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": bot_session,
+            "page": "/",
+        })
+        assert status == 200 and payload.get("aiPlatform") == "", (status, payload)
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": bot_session,
+            "page": "/",
+            "referrerOrigin": "javascript:alert(1)",
+        })
+        assert status == 400, (status, payload)
+
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": bot_session,
+            "phase": "initial",
+            "page": "/",
+            "flags": ["webdriver"],
+            "signals": {"userAgent": "smoke test"},
+        })
+        assert status == 200 and payload.get("score") == 40, (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": bot_session,
+            "phase": "behavioral",
+            "page": "/",
+            "flags": ["webdriver", "webgl_software"],
+            "signals": {"userAgent": "smoke test", "fingerprint": "abc"},
+        })
+        assert status == 200 and payload.get("score") == 70, (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": bot_session,
+            "phase": "initial",
+            "page": "/",
+            "flags": ["not_a_real_flag"],
+        })
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": bot_session,
+            "phase": "initial",
+            "page": "/",
+            "flags": ["webgl_unavailable", "iframe_other_mismatch"],
+        })
+        assert status == 200 and payload.get("score") == 0, (status, payload)
+
+        with sqlite3.connect(os.path.join(data_dir, "test.sqlite")) as admin_db:
+            admin_db.execute(
+                "UPDATE users SET role = 'admin' WHERE username = ?", ("first_player",)
+            )
+
+        status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[0])
+        assert status == 200, (status, payload)
+        matches = [item for item in payload["detections"]
+                   if item["sessionId"] == bot_session]
+        assert len(matches) == 1, matches
+        assert matches[0]["score"] == 70 and matches[0]["phase"] == "behavioral", matches[0]
+        assert matches[0]["flags"] == ["webdriver", "webgl_software"], matches[0]
+        status, payload = request(base, "/api/v1/admin/bot/heartbeats", token=tokens[0])
+        assert status == 200, (status, payload)
+        heartbeat = next(item for item in payload["heartbeats"]
+                         if item["sessionId"] == bot_session)
+        assert heartbeat["aiPlatform"] == "ChatGPT", heartbeat
+        status, payload = request(base, "/api/v1/admin/bot/summary", token=tokens[0])
+        assert status == 200, (status, payload)
+        assert payload["detectionsTotal"] == 1 and payload["detections24h"] == 1, payload
+        assert payload["heartbeats24h"] == 1 and payload["lastHeartbeatAt"], payload
+        assert any(item["platform"] == "ChatGPT" for item in payload["aiPlatforms"]), payload
+        status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[1])
+        assert status == 403, (status, payload)
 
         status, game = request(
             base, "/api/v1/games", "POST",

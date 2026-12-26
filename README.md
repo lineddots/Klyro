@@ -25,6 +25,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Account system with login, signup, logout, profile, inventory, friends, groups, messages, economy, and game discovery API support
 - Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
+- Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -222,6 +223,7 @@ release branch with pull requests and the validation check.
 | Economy | `GET /api/v1/economy`, `POST /api/v1/economy/earn` |
 | Game passes | `GET/POST /api/v1/games/:id/passes`, `POST /api/v1/game-passes/:id/purchase` |
 | Crash reports | `POST /api/v1/crash-reports`, `GET /api/v1/admin/crash-reports` |
+| Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |
@@ -408,6 +410,19 @@ volume. Check update logs with `journalctl -u klyro-update.service`.
 For optional device identifier reports, provide `DEVICE_ID_HMAC_SECRET` in the
 deployment environment (never commit it). The client only submits those reports
 when explicitly opted in and the API URL uses HTTPS.
+
+The website loads `/bot-detection.js`, Klyro's own first-party bot detection
+script, on `/` and `/compare`. The script runs immediate checks at page load
+and behavioral checks after 5 seconds or when the page is left. It scores
+evidence from 0 to 100 and sends only records at or above the initial (20) or
+behavioral (10) threshold to `POST /api/v1/bot/detect`; both phases update one
+record per session and page. A once-per-session heartbeat goes to
+`POST /api/v1/bot/heartbeat`, which classifies AI platform referrals from the
+referrer origin and the `utm_source`, `ref`, and `utm_medium` tags. The script
+sends a browser fingerprint, mouse, click, and scroll pattern summaries, a
+keystroke count with no keys or text, and hidden honeypot field values. Bot
+data stays in the Klyro database, and admins read it through the
+`/api/v1/admin/bot/*` endpoints. Add this collection to your privacy notice.
 
 ## Contributing and Community
 

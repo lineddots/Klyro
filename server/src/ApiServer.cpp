@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -413,6 +414,127 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
     return page;
 }
 
+// Bot detection scoring. Keep this table in sync with WEIGHTS in
+// server/web/bot-detection.js.
+int BotFlagWeight(const std::string& flag)
+{
+    static const std::map<std::string, int> weights{
+        {"webdriver", 40},
+        {"automation_framework", 35},
+        {"headless", 25},
+        {"ai_crawler", 50},
+        {"mouse_low_count", 25},
+        {"mouse_linear_path", 20},
+        {"mouse_constant_velocity", 15},
+        {"mouse_instant_movements", 15},
+        {"mouse_grid_aligned", 10},
+        {"click_instant", 30},
+        {"click_no_pre_move", 20},
+        {"click_ghost", 45},
+        {"scroll_constant_speed", 15},
+        {"synthetic_mouse_move", 40},
+        {"synthetic_click", 35},
+        {"webgl_software", 30},
+        {"webgl_no_unmasked", 25},
+        {"webgl_unavailable", 20},
+        {"webgl_low_extensions", 15},
+        {"audio_zero", 20},
+        {"audio_mocked", 25},
+        {"audio_unavailable", 15},
+        {"audio_timeout", 10},
+        {"canvas_unavailable", 20},
+        {"canvas_blocked", 15},
+        {"cdp_artifact", 40},
+        {"messagechannel_failure", 10},
+        {"chrome_missing_object", 10},
+        {"chrome_missing_app", 10},
+        {"chrome_missing_loadtimes", 10},
+        {"permission_inconsistency", 20},
+        {"iframe_webdriver_true", 40},
+        {"iframe_no_chrome", 25},
+        {"iframe_other_mismatch", 10},
+        {"ai_extension_assistant", 15},
+        {"ai_writing_extension", 10},
+        {"ai_other_signal", 8},
+        {"mutation_observer_modified", 5},
+        {"extension_click", 40},
+        {"extension_click_ratio", 25},
+        {"honeypot", 60},
+    };
+    const auto found = weights.find(flag);
+    return found == weights.end() ? 0 : found->second;
+}
+
+bool IsWeakBotFlag(const std::string& flag)
+{
+    static const std::set<std::string> weak{
+        "mouse_low_count", "webgl_unavailable", "webgl_low_extensions",
+        "audio_unavailable", "audio_timeout", "messagechannel_failure",
+        "iframe_other_mismatch",
+    };
+    return weak.contains(flag);
+}
+
+int BotDetectionScore(const std::vector<std::string>& flags)
+{
+    int strong = 0;
+    int weak = 0;
+    for (const std::string& flag : flags)
+    {
+        if (IsWeakBotFlag(flag))
+            weak += BotFlagWeight(flag);
+        else
+            strong += BotFlagWeight(flag);
+    }
+    return std::min(100, strong + (strong > 0 ? weak : 0));
+}
+
+bool ValidBotSessionId(const Json& value)
+{
+    if (!value.is_string())
+        return false;
+    const std::string text = value.get<std::string>();
+    if (text.size() < 8 || text.size() > 64)
+        return false;
+    return std::all_of(text.begin(), text.end(), [](unsigned char ch)
+    {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    });
+}
+
+bool ValidBotPagePath(const Json& value)
+{
+    return ValidText(value, 512, false, true) &&
+           value.get<std::string>().rfind("/", 0) == 0;
+}
+
+std::string ClassifyBotAiPlatform(const std::string& referrerOrigin,
+                                  const std::string& landingPath)
+{
+    std::string text = referrerOrigin + " " + landingPath;
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    static const std::vector<std::pair<const char*, std::vector<const char*>>> platforms{
+        {"ChatGPT", {"chatgpt.com", "chat.openai.com", "chatgpt", "openai"}},
+        {"Perplexity", {"perplexity.ai", "perplexity"}},
+        {"Google Gemini", {"gemini.google.com", "gemini"}},
+        {"Claude", {"claude.ai", "claude"}},
+        {"DeepSeek", {"deepseek.com", "deepseek"}},
+        {"Microsoft Copilot", {"copilot.microsoft.com", "copilot"}},
+        {"You.com", {"you.com"}},
+        {"Phind", {"phind.com", "phind"}},
+        {"Kagi", {"kagi.com", "kagi"}},
+        {"Meta AI", {"meta.ai"}},
+        {"Grok", {"grok.com", "x.ai", "grok"}},
+    };
+    for (const auto& [platform, needles] : platforms)
+        for (const char* needle : needles)
+            if (text.find(needle) != std::string::npos)
+                return platform;
+    return {};
+}
+
 void SendHtmlPage(const std::string& page, httplib::Response& response)
 {
     response.set_header("Cache-Control", "no-cache");
@@ -429,6 +551,7 @@ void SendHtmlPage(const std::string& page, httplib::Response& response)
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
+                   const std::string& botDetectionScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
                    const httplib::Request& request, httplib::Response& response)
 {
@@ -456,6 +579,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         SendHtmlPage(comparisonPage, response);
         return;
     }
+    if (method == "GET" && path == "/bot-detection.js")
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
+        return;
+    }
     if (method == "GET" && path == "/api/v1")
     {
         Success(response, {
@@ -478,6 +608,11 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                             {"purchase", "/api/v1/game-passes/:id/purchase"}}},
             {"crashReports", {{"report", "/api/v1/crash-reports"},
                               {"list", "/api/v1/admin/crash-reports"}}},
+            {"botDetection", {{"heartbeat", "/api/v1/bot/heartbeat"},
+                               {"detect", "/api/v1/bot/detect"},
+                               {"detections", "/api/v1/admin/bot/detections"},
+                               {"heartbeats", "/api/v1/admin/bot/heartbeats"},
+                               {"summary", "/api/v1/admin/bot/summary"}}},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -2132,6 +2267,96 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "POST" && path == "/api/v1/bot/heartbeat")
+    {
+        if (!RateLimit(db, "bot-heartbeat:" + ClientAddress(request), 60, 3600))
+        {
+            Error(response, 429, "Too many bot heartbeats");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())))
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const Json pageValue = body.value("page", Json("/"));
+        const Json referrerValue = body.value("referrerOrigin", Json(""));
+        const Json landingValue = body.value("landingPath", Json(""));
+        if (!ValidBotPagePath(pageValue) || !ValidText(referrerValue, 256, true, true) ||
+            !ValidText(landingValue, 512, true, true))
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const std::string referrerOrigin = referrerValue.get<std::string>();
+        if (!referrerOrigin.empty() && referrerOrigin.rfind("https://", 0) != 0 &&
+            referrerOrigin.rfind("http://", 0) != 0)
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const std::string landingPath = landingValue.get<std::string>();
+        const std::string platform = ClassifyBotAiPlatform(referrerOrigin, landingPath);
+        db.Execute("INSERT OR IGNORE INTO bot_heartbeats(session_id, page_path, "
+                   "referrer_origin, landing_path, ai_platform, created_at) "
+                   "VALUES(?, ?, ?, ?, ?, ?)",
+                   body["sessionId"].get<std::string>(), pageValue.get<std::string>(),
+                   referrerOrigin, landingPath, platform, Now());
+        Success(response, {{"received", true}, {"aiPlatform", platform}});
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/bot/detect")
+    {
+        if (!RateLimit(db, "bot-detect:" + ClientAddress(request), 120, 3600))
+        {
+            Error(response, 429, "Too many bot detections");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())) ||
+            !body.contains("phase") || !body["phase"].is_string() ||
+            (body["phase"].get<std::string>() != "initial" &&
+             body["phase"].get<std::string>() != "behavioral") ||
+            !body.contains("flags") || !body["flags"].is_array() ||
+            body["flags"].size() > 64)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const Json pageValue = body.value("page", Json("/"));
+        const Json signalsValue = body.value("signals", Json::object());
+        if (!ValidBotPagePath(pageValue) || !signalsValue.is_object() ||
+            signalsValue.dump().size() > 8192)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        std::vector<std::string> flags;
+        for (const Json& flag : body["flags"])
+        {
+            if (!flag.is_string() || BotFlagWeight(flag.get<std::string>()) == 0)
+            {
+                Error(response, 400, "Invalid bot detection");
+                return;
+            }
+            flags.push_back(flag.get<std::string>());
+        }
+        const int score = BotDetectionScore(flags);
+        const std::string now = Now();
+        db.Execute("INSERT INTO bot_detections(session_id, page_path, phase, score, flags, "
+                   "signals, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT(session_id, page_path) DO UPDATE SET phase = excluded.phase, "
+                   "score = excluded.score, flags = excluded.flags, signals = excluded.signals, "
+                   "updated_at = excluded.updated_at",
+                   body["sessionId"].get<std::string>(), pageValue.get<std::string>(),
+                   body["phase"].get<std::string>(), score, Json(flags).dump(),
+                   signalsValue.dump(), now, now);
+        Success(response, {{"received", true}, {"score", score}});
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/crash-reports")
     {
         if (!RateLimit(db, "crash:" + ClientAddress(request), 10, 3600))
@@ -2193,6 +2418,111 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                {"log", row["log_text"]},
                                {"createdAt", row["created_at"]}});
         Success(response, {{"reports", reports}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/detections")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json detections = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, session_id, page_path, phase, score, flags, signals, "
+                 "created_at, updated_at FROM bot_detections "
+                 "ORDER BY updated_at DESC, id DESC LIMIT ?", limit))
+        {
+            Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
+            Json signals = Json::parse(row.value("signals", std::string("{}")), nullptr, false);
+            detections.push_back({
+                {"id", row["id"]},
+                {"sessionId", row["session_id"]},
+                {"page", row["page_path"]},
+                {"phase", row["phase"]},
+                {"score", row["score"]},
+                {"flags", flags.is_array() ? flags : Json::array()},
+                {"signals", signals.is_object() ? signals : Json::object()},
+                {"createdAt", row["created_at"]},
+                {"updatedAt", row["updated_at"]},
+            });
+        }
+        Success(response, {{"detections", detections}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/heartbeats")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json heartbeats = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, session_id, page_path, referrer_origin, landing_path, "
+                 "ai_platform, created_at FROM bot_heartbeats ORDER BY id DESC LIMIT ?", limit))
+            heartbeats.push_back({
+                {"id", row["id"]},
+                {"sessionId", row["session_id"]},
+                {"page", row["page_path"]},
+                {"referrerOrigin", row["referrer_origin"]},
+                {"landingPath", row["landing_path"]},
+                {"aiPlatform", row["ai_platform"]},
+                {"createdAt", row["created_at"]},
+            });
+        Success(response, {{"heartbeats", heartbeats}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/summary")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM bot_heartbeats");
+        const std::string lastSeen = last.is_object() && last.contains("last_seen") &&
+                last["last_seen"].is_string()
+            ? last["last_seen"].get<std::string>() : std::string();
+        const auto countSince = [&](const std::string& sql, const std::string& since)
+        {
+            const Json row = db.One(sql, since);
+            return row.is_object() ? row.value("count", 0LL) : 0LL;
+        };
+        const std::string dayAgo = AfterSeconds(-86400);
+        const std::string weekAgo = AfterSeconds(-604800);
+        const long long heartbeats24h = countSince(
+            "SELECT COUNT(*) AS count FROM bot_heartbeats WHERE created_at >= ?", dayAgo);
+        const long long heartbeats7d = countSince(
+            "SELECT COUNT(*) AS count FROM bot_heartbeats WHERE created_at >= ?", weekAgo);
+        const long long detections24h = countSince(
+            "SELECT COUNT(*) AS count FROM bot_detections WHERE updated_at >= ?", dayAgo);
+        const long long detections7d = countSince(
+            "SELECT COUNT(*) AS count FROM bot_detections WHERE updated_at >= ?", weekAgo);
+        const Json totalRow = db.One("SELECT COUNT(*) AS count FROM bot_detections");
+        const long long detectionsTotal = totalRow.is_object()
+            ? totalRow.value("count", 0LL) : 0LL;
+        Json aiPlatforms = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT ai_platform AS platform, COUNT(*) AS sessions FROM bot_heartbeats "
+                 "WHERE ai_platform != '' GROUP BY ai_platform "
+                 "ORDER BY sessions DESC, ai_platform"))
+            aiPlatforms.push_back({{"platform", row["platform"]},
+                                   {"sessions", row["sessions"]}});
+        Success(response, {{"lastHeartbeatAt", lastSeen},
+                           {"heartbeats24h", heartbeats24h},
+                           {"heartbeats7d", heartbeats7d},
+                           {"detections24h", detections24h},
+                           {"detections7d", detections7d},
+                           {"detectionsTotal", detectionsTotal},
+                           {"aiPlatforms", aiPlatforms}});
         return;
     }
 
@@ -2308,6 +2638,7 @@ int RunApiServer(const std::string& host, int port,
     std::filesystem::create_directories(assetDirectory);
     const std::string landingPage = LoadWebPage(webDirectory, "index.html");
     const std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
+    const std::string botDetectionScript = LoadWebPage(webDirectory, "bot-detection.js");
 
     Database database(databasePath);
     database.Migrate(migrationDirectory);
@@ -2327,7 +2658,7 @@ int RunApiServer(const std::string& host, int port,
         try
         {
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          publicBaseUrl, deviceIdHmacSecret,
+                          botDetectionScript, publicBaseUrl, deviceIdHmacSecret,
                           request, response);
         }
         catch (const std::exception& exception)

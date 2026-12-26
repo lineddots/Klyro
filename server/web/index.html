@@ -199,6 +199,7 @@
       .search { flex: 1; width: auto; }
     }
   </style>
+  <script async src="/bot-detection.js"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -253,6 +254,7 @@
           <div class="game-tools">
             <label class="skip" for="game-search">Search games</label>
             <input class="search" id="game-search" type="search" placeholder="Search experiences" autocomplete="off">
+            <input type="text" name="website_url" class="honeypot" style="display: none" tabindex="-1" autocomplete="off" aria-hidden="true">
             <button class="refresh" id="refresh-games" type="button" aria-label="Refresh games">
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-2a7 7 0 0 1 12-4l3 3M4 14l3 3a7 7 0 0 0 12-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
