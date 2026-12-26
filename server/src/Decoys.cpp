@@ -309,6 +309,349 @@ bool ValidOpaqueToken(const std::string& value, size_t minLength, size_t maxLeng
     return true;
 }
 
+bool NormalizeDecoyType(const Json& value, std::string& out, std::string& error)
+{
+    if (!value.is_string())
+    {
+        error = "decoy_type must be link or endpoint";
+        return false;
+    }
+    const std::string type = Lower(TrimCopy(value.get<std::string>()));
+    if (type != "link" && type != "endpoint")
+    {
+        error = "decoy_type must be link or endpoint";
+        return false;
+    }
+    out = type;
+    return true;
+}
+
+bool NormalizeAllowedMethods(const Json& value, std::string& out, std::string& error)
+{
+    if (!value.is_array() || value.size() > 5)
+    {
+        error = "allowed_methods must be an array of GET, POST, PUT, DELETE, or PATCH";
+        return false;
+    }
+    static const std::vector<std::string> order{"GET", "POST", "PUT", "DELETE", "PATCH"};
+    std::set<std::string> selected;
+    for (const Json& item : value)
+    {
+        if (!item.is_string())
+        {
+            error = "allowed_methods must be an array of GET, POST, PUT, DELETE, or PATCH";
+            return false;
+        }
+        const std::string method = Lower(TrimCopy(item.get<std::string>()));
+        std::string canonical;
+        for (const std::string& candidate : order)
+            if (Lower(candidate) == method)
+                canonical = candidate;
+        if (canonical.empty())
+        {
+            error = "allowed_methods must be an array of GET, POST, PUT, DELETE, or PATCH";
+            return false;
+        }
+        selected.insert(canonical);
+    }
+    Json methods = Json::array();
+    for (const std::string& method : order)
+        if (selected.contains(method))
+            methods.push_back(method);
+    out = methods.dump();
+    return true;
+}
+
+bool NormalizeCaptureBody(const Json& value, bool& out, std::string& error)
+{
+    if (!value.is_boolean())
+    {
+        error = "capture_body must be a boolean";
+        return false;
+    }
+    out = value.get<bool>();
+    return true;
+}
+
+bool NormalizeExpectedContentType(const Json& value, std::string& out, std::string& error)
+{
+    if (value.is_null())
+    {
+        out.clear();
+        return true;
+    }
+    if (!value.is_string())
+    {
+        error = "expected_content_type must be any, application/json, text/xml, "
+                "application/x-www-form-urlencoded, or multipart/form-data";
+        return false;
+    }
+    const std::string text = Lower(TrimCopy(value.get<std::string>()));
+    if (text.empty() || text == "any")
+    {
+        out.clear();
+        return true;
+    }
+    if (text != "application/json" && text != "text/xml" &&
+        text != "application/x-www-form-urlencoded" && text != "multipart/form-data")
+    {
+        error = "expected_content_type must be any, application/json, text/xml, "
+                "application/x-www-form-urlencoded, or multipart/form-data";
+        return false;
+    }
+    out = text;
+    return true;
+}
+
+Json ReadJsonBody(const httplib::Request& request)
+{
+    if (request.body.empty())
+        return Json::object();
+    Json body = Json::parse(request.body, nullptr, false);
+    if (body.is_discarded())
+        return Json(nullptr);
+    return body;
+}
+
+// Convert captured bytes to JSON-safe UTF-8. Control bytes become spaces and
+// invalid UTF-8 sequences become '?'. The result is capped at maxBytes.
+std::string SanitizeBodyText(const std::string& input, size_t maxBytes)
+{
+    std::string out;
+    out.reserve(std::min(input.size(), maxBytes));
+    size_t i = 0;
+    while (i < input.size() && out.size() < maxBytes)
+    {
+        const unsigned char ch = static_cast<unsigned char>(input[i]);
+        if (ch < 0x80)
+        {
+            if (ch == 0x09 || ch == 0x0a || ch == 0x0d || (ch >= 0x20 && ch != 0x7f))
+                out.push_back(static_cast<char>(ch));
+            else
+                out.push_back(' ');
+            ++i;
+            continue;
+        }
+        size_t length = 0;
+        if ((ch & 0xe0) == 0xc0)
+            length = 2;
+        else if ((ch & 0xf0) == 0xe0)
+            length = 3;
+        else if ((ch & 0xf8) == 0xf0)
+            length = 4;
+        bool valid = length != 0 && i + length <= input.size();
+        if (valid)
+        {
+            for (size_t k = 1; k < length; ++k)
+            {
+                if ((static_cast<unsigned char>(input[i + k]) & 0xc0) != 0x80)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (valid && length > 1)
+        {
+            const unsigned char second = static_cast<unsigned char>(input[i + 1]);
+            if ((length == 2 && second < 0xa0) ||
+                (length == 3 && ch == 0xe0 && second < 0xa0) ||
+                (length == 3 && ch == 0xed && second >= 0xa0) ||
+                (length == 4 && ch == 0xf0 && second < 0x90) ||
+                (length == 4 && ch > 0xf4))
+                valid = false;
+        }
+        if (!valid)
+        {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        if (out.size() + length > maxBytes)
+            break;
+        out.append(input, i, length);
+        i += length;
+    }
+    return out;
+}
+
+bool ContainsLower(const std::string& lower, const char* pattern)
+{
+    return lower.find(pattern) != std::string::npos;
+}
+
+bool ContainsStandaloneId(const std::string& lower, const std::string& raw)
+{
+    const std::string trimmed = Lower(TrimCopy(raw));
+    if (trimmed == "id")
+        return true;
+    for (const char* pattern : {"; id", ";id", "| id", "|id", "$(id", "&& id", "\nid\n"})
+        if (lower.find(pattern) != std::string::npos)
+            return true;
+    return false;
+}
+
+std::vector<std::string> ScanAttackSignatures(const std::string& rawBody,
+                                              const std::string& contentType)
+{
+    std::vector<std::string> found;
+    if (rawBody.empty())
+        return found;
+    const std::string lower = Lower(rawBody);
+    const std::string type = Lower(contentType);
+    const bool json = type.find("json") != std::string::npos;
+    const bool xml = type.find("xml") != std::string::npos;
+
+    bool sql = false;
+    for (const char* pattern : {"' or '1'='1", "' or 1=1", "union select", "; drop ",
+                               "waitfor delay", "sleep(5)", "xp_cmdshell", "'; drop"})
+        if (ContainsLower(lower, pattern))
+            sql = true;
+    if (sql)
+        found.push_back("sql_injection");
+
+    bool command = false;
+    for (const char* pattern : {"; whoami", "| cat ", "|cat ", "$(uname", "/bin/bash",
+                               "bash -c", "cmd.exe", "powershell "})
+        if (ContainsLower(lower, pattern))
+            command = true;
+    if (ContainsStandaloneId(lower, rawBody))
+        command = true;
+    if (command)
+        found.push_back("command_injection");
+
+    bool xss = ContainsLower(lower, "<script") || ContainsLower(lower, "javascript:") ||
+               ContainsLower(lower, "onerror=") ||
+               (ContainsLower(lower, "<iframe") && ContainsLower(lower, "srcdoc")) ||
+               ContainsLower(lower, "onload=");
+    if (!xss && ContainsLower(lower, "<img") && ContainsLower(lower, "onerror"))
+        xss = true;
+    if (xss)
+        found.push_back("xss");
+
+    bool traversal = ContainsLower(lower, "../") || rawBody.find("..\\") != std::string::npos ||
+                     ContainsLower(lower, "%2e%2e%2f") || ContainsLower(lower, "/etc/passwd") ||
+                     ContainsLower(lower, "c:\\windows");
+    if (traversal)
+        found.push_back("path_traversal");
+
+    if (json)
+    {
+        std::string compact;
+        compact.reserve(lower.size());
+        for (unsigned char ch : lower)
+            if (!std::isspace(ch))
+                compact.push_back(static_cast<char>(ch));
+        if (compact.find("\"role\":\"admin\"") != std::string::npos ||
+            compact.find("\"isadmin\":true") != std::string::npos ||
+            compact.find("\"is_admin\":true") != std::string::npos ||
+            compact.find("\"permissions\":") != std::string::npos)
+            found.push_back("mass_assignment");
+    }
+
+    if (xml)
+    {
+        const bool xxe = (ContainsLower(lower, "<!doctype") && ContainsLower(lower, "<!entity")) ||
+                         (ContainsLower(lower, "system") &&
+                          (ContainsLower(lower, "file:") || ContainsLower(lower, "http:")));
+        if (xxe)
+            found.push_back("xxe");
+    }
+
+    if (rawBody.find("O:") != std::string::npos && rawBody.find(":{") != std::string::npos)
+        found.push_back("php_serialization");
+
+    const size_t start = rawBody.find_first_not_of(" \t\r\n");
+    if (start != std::string::npos && rawBody.compare(start, 5, "rO0AB") == 0)
+        found.push_back("java_serialization");
+    return found;
+}
+
+int AttackSignatureScore(const std::vector<std::string>& signatures)
+{
+    if (signatures.empty())
+        return 0;
+    static const std::map<std::string, int> points{
+        {"sql_injection", 50}, {"command_injection", 60}, {"xss", 40},
+        {"path_traversal", 50}, {"mass_assignment", 45}, {"xxe", 55},
+        {"php_serialization", 60}, {"java_serialization", 60}};
+    int best = 0;
+    for (const std::string& signature : signatures)
+    {
+        const auto found = points.find(signature);
+        if (found != points.end())
+            best = std::max(best, found->second);
+    }
+    return std::min(100, best + 20 * (static_cast<int>(signatures.size()) - 1));
+}
+
+Json MitreForPath(const std::string& path)
+{
+    struct Tactic
+    {
+        const char* id;
+        const char* name;
+        std::vector<std::pair<const char*, const char*>> techniques;
+    };
+    static const std::vector<Tactic> tactics{
+        {"TA0006", "Credential Access",
+         {{"T1110", "Brute Force"},
+          {"T1078", "Valid Accounts"},
+          {"T1556", "Modify Authentication Process"}}},
+        {"TA0007", "Discovery",
+         {{"T1082", "System Information Discovery"},
+          {"T1083", "File and Directory Discovery"},
+          {"T1046", "Network Service Discovery"}}},
+        {"TA0009", "Collection",
+         {{"T1005", "Data from Local System"},
+          {"T1213", "Data from Information Repositories"},
+          {"T1530", "Data from Cloud Storage"}}},
+        {"TA0043", "Reconnaissance",
+         {{"T1595", "Active Scanning"},
+          {"T1592", "Gather Victim Host Information"},
+          {"T1590", "Gather Victim Network Information"}}},
+    };
+    const std::string lower = Lower(path);
+    const auto has = [&](const char* token) { return lower.find(token) != std::string::npos; };
+    const Tactic* chosen = &tactics[3];
+    if (has("admin") || has("backup") || has("phpmyadmin") || has("wp-"))
+        chosen = &tactics[3];
+    else if (has("login") || has("auth") || has("token") || has("oauth") ||
+             has("password") || has("signin") || has("session"))
+        chosen = &tactics[0];
+    else if (has("debug") || has("config") || has("health") || has("status") ||
+             has("info") || has("env") || has("metrics") || has("internal"))
+        chosen = &tactics[1];
+    else if (has("export") || has("download") || has("files") || has("sql") ||
+             has("query") || has("users"))
+        chosen = &tactics[2];
+    Json techniques = Json::array();
+    for (const auto& [id, name] : chosen->techniques)
+        techniques.push_back({{"id", id}, {"name", name}});
+    return {{"tactic", {{"id", chosen->id}, {"name", chosen->name}}},
+            {"confidence", "high"},
+            {"techniques", techniques}};
+}
+
+std::vector<std::string> AllowedScopes()
+{
+    return {"detections:read", "detections:write", "domains:read", "domains:write",
+            "decoy-delivery:write", "automation:read"};
+}
+
+bool ValidSourceToken(const std::string& value)
+{
+    if (value.empty() || value.size() > 32)
+        return false;
+    for (unsigned char ch : value)
+    {
+        const bool ok = std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 std::string StripPort(std::string host)
 {
     host = Lower(TrimCopy(host));
@@ -586,6 +929,13 @@ Json DecoyJson(Database& db, const Json& row, const Decoys::Runtime& runtime,
     const std::string hosting = row.value("hosting", std::string("shared"));
     const std::string customDomain = row.value("custom_domain", std::string());
     const std::string decoyPath = row.value("page_path", std::string("/"));
+    const std::string decoyType = row.value("decoy_type", std::string("link"));
+    Json allowedMethods = Json::parse(row.value("allowed_methods", std::string("[]")),
+                                      nullptr, false);
+    if (allowedMethods.is_discarded() || !allowedMethods.is_array())
+        allowedMethods = Json::array();
+    const bool captureBody = row.value("capture_body", 0LL) != 0;
+    const std::string expectedContentType = row.value("expected_content_type", std::string());
     std::string url;
     if (hosting == "custom" && !customDomain.empty())
         url = "https://" + customDomain + decoyPath;
@@ -610,12 +960,16 @@ Json DecoyJson(Database& db, const Json& row, const Decoys::Runtime& runtime,
         {"id", id},
         {"name", row.value("name", std::string())},
         {"short_code", shortCode},
-        {"decoy_type", row.value("decoy_type", std::string("link"))},
+        {"decoy_type", decoyType},
         {"hosting", hosting},
         {"custom_domain_id", customDomainId ? Json(*customDomainId) : Json(nullptr)},
         {"custom_domain", customDomain.empty() ? Json(nullptr) : Json(customDomain)},
         {"path", decoyPath},
         {"url", url.empty() ? Json(nullptr) : Json(url)},
+        {"allowed_methods", allowedMethods},
+        {"capture_body", captureBody},
+        {"expected_content_type",
+         expectedContentType.empty() ? Json(nullptr) : Json(expectedContentType)},
         {"trigger_action", row.value("trigger_action", std::string("log"))},
         {"redirect_url", redirect.empty() ? Json(nullptr) : Json(redirect)},
         {"poison_content", poison},
@@ -1071,10 +1425,11 @@ Json DomainJson(const Json& row, const Decoys::Runtime& runtime)
 Json ApiKeyJson(const Json& row)
 {
     Json scopes = Json::parse(row.value("scopes", std::string("[]")), nullptr, false);
-    if (!scopes.is_array())
+    if (scopes.is_discarded() || !scopes.is_array())
         scopes = Json::array();
     const std::string expires = row.value("expires_at", std::string());
     const std::string revoked = row.value("revoked_at", std::string());
+    const std::string lastUsed = row.value("last_used_at", std::string());
     std::optional<std::int64_t> propertyId;
     if (!IsNullField(row, "property_id"))
         propertyId = row["property_id"].get<std::int64_t>();
@@ -1086,70 +1441,86 @@ Json ApiKeyJson(const Json& row)
         {"property_id", propertyId ? Json(*propertyId) : Json(nullptr)},
         {"expires_at", expires.empty() ? Json(nullptr) : Json(expires)},
         {"revoked_at", revoked.empty() ? Json(nullptr) : Json(revoked)},
+        {"last_used_at", lastUsed.empty() ? Json(nullptr) : Json(lastUsed)},
         {"created_at", row.value("created_at", std::string())},
     };
 }
 
-struct IngestKey
+struct ApiKeyAuth
 {
     std::int64_t id = 0;
-    std::int64_t propertyId = 0;
+    std::string name;
+    std::vector<std::string> scopes;
+    std::optional<std::int64_t> propertyId;
+    std::string expiresAt;
+    std::string lastUsedAt;
 };
 
-std::optional<IngestKey> AuthenticateIngestKey(Database& db, const httplib::Request& request,
-                                               int& status, std::string& message)
+std::vector<std::string> ParseStoredScopes(const Json& row)
 {
+    std::vector<std::string> scopes;
+    const Json parsed = Json::parse(row.value("scopes", std::string("[]")), nullptr, false);
+    if (parsed.is_array())
+        for (const Json& item : parsed)
+            if (item.is_string())
+                scopes.push_back(item.get<std::string>());
+    return scopes;
+}
+
+std::optional<ApiKeyAuth> AuthenticateApiKey(Database& db, const httplib::Request& request,
+                                              const std::string& requiredScope,
+                                              bool requireProperty, int& status,
+                                              std::string& message)
+{
+    status = 401;
+    message = "Invalid API key";
     const std::string authorization = request.get_header_value("Authorization");
     if (authorization.rfind("Bearer sk_live_", 0) != 0)
-    {
-        status = 401;
-        message = "Invalid API key";
         return std::nullopt;
-    }
-    const std::string token = authorization.substr(7);
+    const std::string token = TrimCopy(authorization.substr(7));
     if (token.size() < 12 || token.size() > 128)
-    {
-        status = 401;
-        message = "Invalid API key";
         return std::nullopt;
-    }
     const Json row = db.One(
-        "SELECT id, scopes, property_id, expires_at, revoked_at FROM api_keys "
-        "WHERE key_hash = ?", Sha256Hex(token));
-    const std::string revoked = row.is_null() ? std::string() : row.value("revoked_at", std::string());
-    const std::string expires = row.is_null() ? std::string() : row.value("expires_at", std::string());
-    if (row.is_null() || !revoked.empty() || (!expires.empty() && expires <= NowIso()))
-    {
-        status = 401;
-        message = "Invalid API key";
+        "SELECT id, name, scopes, property_id, expires_at, revoked_at, last_used_at "
+        "FROM api_keys WHERE key_hash = ?", Sha256Hex(token));
+    if (row.is_null())
         return std::nullopt;
-    }
-    bool hasScope = false;
-    const Json scopes = Json::parse(row.value("scopes", std::string("[]")), nullptr, false);
-    if (scopes.is_array())
-        for (const Json& scope : scopes)
-            if (scope.is_string() && scope.get<std::string>() == "decoy-delivery:write")
-                hasScope = true;
-    if (!hasScope)
+    const std::string revoked = row.value("revoked_at", std::string());
+    const std::string expires = row.value("expires_at", std::string());
+    if (!revoked.empty() || (!expires.empty() && expires <= NowIso()))
+        return std::nullopt;
+    ApiKeyAuth auth;
+    auth.id = row.value("id", 0LL);
+    auth.name = row.value("name", std::string());
+    auth.scopes = ParseStoredScopes(row);
+    auth.expiresAt = expires;
+    auth.lastUsedAt = row.value("last_used_at", std::string());
+    if (!IsNullField(row, "property_id"))
+        auth.propertyId = row["property_id"].get<std::int64_t>();
+    if (!requiredScope.empty() &&
+        std::find(auth.scopes.begin(), auth.scopes.end(), requiredScope) == auth.scopes.end())
     {
         status = 403;
-        message = "API key lacks decoy-delivery:write scope";
+        message = "API key lacks " + requiredScope + " scope";
         return std::nullopt;
     }
-    if (IsNullField(row, "property_id"))
+    if (requireProperty && !auth.propertyId)
     {
         status = 403;
         message = "API key is not bound to a property";
         return std::nullopt;
     }
-    const std::int64_t propertyId = row["property_id"].get<std::int64_t>();
-    if (db.One("SELECT id FROM properties WHERE id = ?", propertyId).is_null())
+    if (auth.propertyId &&
+        db.One("SELECT id FROM properties WHERE id = ?", *auth.propertyId).is_null())
     {
         status = 403;
         message = "API key property is not available";
         return std::nullopt;
     }
-    return IngestKey{row.value("id", 0LL), propertyId};
+    const std::string now = NowIso();
+    db.Execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", now, auth.id);
+    auth.lastUsedAt = now;
+    return auth;
 }
 
 Json DetectionJson(const Json& row)
@@ -1157,18 +1528,67 @@ Json DetectionJson(const Json& row)
     std::optional<std::int64_t> decoyId;
     if (!IsNullField(row, "decoy_id"))
         decoyId = row["decoy_id"].get<std::int64_t>();
+    std::optional<std::int64_t> propertyId;
+    if (!IsNullField(row, "property_id"))
+        propertyId = row["property_id"].get<std::int64_t>();
+    const std::string source = row.value("source", std::string("decoy_link"));
+    const std::string method = row.value("method", std::string());
+    const std::string path = row.value("path", std::string());
+    const std::string requestBody = row.value("request_body", std::string());
+    Json signatures = Json::parse(row.value("attack_signatures", std::string("[]")),
+                                  nullptr, false);
+    if (signatures.is_discarded() || !signatures.is_array())
+        signatures = Json::array();
+    Json mitre = nullptr;
+    const std::string mitreText = row.value("mitre", std::string());
+    if (!mitreText.empty())
+    {
+        Json parsed = Json::parse(mitreText, nullptr, false);
+        if (!parsed.is_discarded())
+            mitre = parsed;
+    }
+    Json metadata = nullptr;
+    if (source == "endpoint")
+    {
+        metadata = {{"path", path},
+                    {"request_method", method},
+                    {"request_body", requestBody},
+                    {"attack_signatures", signatures}};
+    }
+    else
+    {
+        const std::string metaText = row.value("metadata", std::string());
+        if (!metaText.empty())
+        {
+            Json parsed = Json::parse(metaText, nullptr, false);
+            if (!parsed.is_discarded())
+                metadata = parsed;
+        }
+    }
     return {
         {"id", row.value("id", 0LL)},
         {"decoy_id", decoyId ? Json(*decoyId) : Json(nullptr)},
         {"decoy_name", row.value("decoy_name", std::string())},
         {"kind", row.value("kind", std::string())},
+        {"source", source},
         {"arrival", row.value("arrival", std::string())},
         {"delivery_id", row.value("delivery_id", std::string())},
         {"ip_hash", row.value("ip_hash", std::string())},
         {"user_agent", row.value("user_agent", std::string())},
-        {"method", row.value("method", std::string())},
-        {"path", row.value("path", std::string())},
+        {"method", method},
+        {"request_method", method},
+        {"path", path},
         {"host", row.value("host", std::string())},
+        {"content_type", row.value("content_type", std::string())},
+        {"request_body_size", row.value("request_body_size", 0LL)},
+        {"has_auth_header", row.value("has_auth_header", 0LL) != 0},
+        {"attack_signatures", signatures},
+        {"attack_signature_score", row.value("attack_signature_score", 0LL)},
+        {"unified_score", row.value("unified_score", 0LL)},
+        {"threat_category", row.value("threat_category", std::string())},
+        {"mitre", mitre},
+        {"metadata", metadata},
+        {"property_id", propertyId ? Json(*propertyId) : Json(nullptr)},
         {"created_at", row.value("created_at", std::string())},
     };
 }
@@ -1227,6 +1647,27 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
     const std::string host = StripPort(request.get_header_value("Host"));
     if (host.empty())
         return false;
+
+    // Optional delivery-ID path prefix: /r/<delivery_id>/<decoy path>. The
+    // prefix names the delivery that carried the trap address. The rest of the
+    // path is the effective decoy path on every host, shared or custom.
+    std::string deliveryId;
+    std::string effectivePath = request.path;
+    if (request.path.rfind("/r/", 0) == 0)
+    {
+        const std::string rest = request.path.substr(3);
+        const size_t slash = rest.find('/');
+        const std::string candidate =
+            rest.substr(0, slash == std::string::npos ? rest.size() : slash);
+        if (ValidOpaqueToken(candidate, 8, 64))
+        {
+            deliveryId = candidate;
+            effectivePath = slash == std::string::npos ? "/" : rest.substr(slash);
+            if (effectivePath.empty())
+                effectivePath = "/";
+        }
+    }
+
     bool shared = false;
     Json row;
     if (!runtime.sharedBase.empty())
@@ -1250,7 +1691,7 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
         row = db.One(
             "SELECT d.* FROM decoys d JOIN decoy_domains cd ON cd.id = d.custom_domain_id "
             "WHERE d.hosting = 'custom' AND cd.verified = 1 AND cd.domain = ? "
-            "AND d.page_path = ? ORDER BY d.id LIMIT 1", host, request.path);
+            "AND d.page_path = ? ORDER BY d.id LIMIT 1", host, effectivePath);
     }
     if (row.is_null())
     {
@@ -1280,6 +1721,18 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
     response.set_header("Cache-Control", "no-store");
     response.set_header("X-Content-Type-Options", "nosniff");
 
+    const std::string decoyType = row.value("decoy_type", std::string("link"));
+    // Shared endpoint decoys answer only their exact path. Shared link decoys
+    // keep answering any path on the shared subdomain.
+    if (shared && decoyType == "endpoint" &&
+        effectivePath != row.value("page_path", std::string("/")))
+    {
+        response.status = 404;
+        response.set_content(Json{{"error", "Not found"}}.dump(),
+                             "application/json; charset=utf-8");
+        return true;
+    }
+
     const std::int64_t decoyId = row.value("id", 0LL);
     const std::int64_t nowEpoch = NowEpoch();
     const std::int64_t nonTestCount = NonTestCount(db, decoyId);
@@ -1290,6 +1743,27 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
         response.set_content(Json{{"error", "Not found"}}.dump(),
                              "application/json; charset=utf-8");
         return true;
+    }
+
+    if (decoyType == "endpoint")
+    {
+        const Json allowed = Json::parse(row.value("allowed_methods", std::string("[]")),
+                                         nullptr, false);
+        bool methodAllowed = true;
+        if (allowed.is_array() && !allowed.empty())
+        {
+            methodAllowed = false;
+            for (const Json& item : allowed)
+                if (item.is_string() && item.get<std::string>() == request.method)
+                    methodAllowed = true;
+        }
+        if (!methodAllowed)
+        {
+            response.status = 405;
+            response.set_content(Json{{"error", "method not allowed"}}.dump(),
+                                 "application/json; charset=utf-8");
+            return true;
+        }
     }
 
     bool admin = false;
@@ -1307,18 +1781,8 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
         kind = request.get_header_value("X-Klyro-Decoy-Test") == "1" ? "test" : "owner";
 
     std::string arrival;
-    std::string deliveryId;
     if (kind == "access")
     {
-        if (shared && request.path.rfind("/r/", 0) == 0)
-        {
-            const std::string rest = request.path.substr(3);
-            const size_t slash = rest.find('/');
-            const std::string candidate =
-                rest.substr(0, slash == std::string::npos ? rest.size() : slash);
-            if (ValidOpaqueToken(candidate, 8, 64))
-                deliveryId = candidate;
-        }
         if (!deliveryId.empty())
         {
             const std::string cutoff = IsoMs(nowEpoch - kDedupeSeconds);
@@ -1343,7 +1807,7 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
         }
         else
         {
-            const std::string lowerPath = Lower(request.path);
+            const std::string lowerPath = Lower(effectivePath);
             if (lowerPath == "/robots.txt" || lowerPath == "/sitemap.xml")
                 arrival = "host_probe";
             else
@@ -1351,14 +1815,51 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
         }
     }
 
+    const std::string source = decoyType == "endpoint" ? "endpoint" : "decoy_link";
+    std::string contentType;
+    std::string requestBody;
+    std::string mitreJson;
+    std::string signaturesJson = "[]";
+    std::int64_t requestBodySize = 0;
+    int hasAuthHeader = 0;
+    int signatureScore = 0;
+    int unifiedScore = 0;
+    std::string threatCategory;
+    if (decoyType == "endpoint")
+    {
+        contentType = CleanText(request.get_header_value("Content-Type"), 256);
+        hasAuthHeader = request.get_header_value("Authorization").empty() ? 0 : 1;
+        mitreJson = MitreForPath(request.path).dump();
+        const bool bodyMethod = request.method == "POST" || request.method == "PUT" ||
+                                request.method == "DELETE" || request.method == "PATCH";
+        std::vector<std::string> signatures;
+        if (row.value("capture_body", 0LL) != 0 && bodyMethod)
+        {
+            requestBodySize = static_cast<std::int64_t>(request.body.size());
+            const std::string captured = request.body.substr(0, 1048576);
+            signatures = ScanAttackSignatures(captured, contentType);
+            requestBody = SanitizeBodyText(captured, 10240);
+            signatureScore = AttackSignatureScore(signatures);
+        }
+        signaturesJson = Json(signatures).dump();
+        unifiedScore = std::min(100, 20 + signatureScore);
+        threatCategory = signatures.empty() ? "scanner" : "attacker";
+    }
+    std::optional<std::int64_t> propertyId;
+    if (!IsNullField(row, "property_id"))
+        propertyId = row["property_id"].get<std::int64_t>();
+    const SqlValue propertyValue = propertyId ? SqlValue(*propertyId) : SqlValue(nullptr);
     db.Execute(
         "INSERT INTO decoy_detections(decoy_id, decoy_name, kind, arrival, delivery_id, "
-        "ip_hash, user_agent, method, path, host, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "ip_hash, user_agent, method, path, host, created_at, property_id, source, "
+        "request_body, attack_signatures, request_body_size, content_type, has_auth_header, "
+        "attack_signature_score, unified_score, threat_category, mitre) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         decoyId, row.value("name", std::string()), kind, arrival, deliveryId, ipHash,
         CleanText(request.get_header_value("User-Agent"), 512),
         CleanText(request.method, 16), CleanText(request.path, 512), CleanText(host, 253),
-        NowIso());
+        NowIso(), propertyValue, source, requestBody, signaturesJson, requestBodySize,
+        contentType, hasAuthHeader, signatureScore, unifiedScore, threatCategory, mitreJson);
 
     const std::string action = row.value("trigger_action", std::string("log"));
     if (action == "block")
@@ -1371,10 +1872,17 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
     {
         response.status = 200;
         const std::string poison = row.value("poison_content", std::string());
-        const std::string body = poison.empty()
-            ? Json{{"status", "success"}, {"data", Json::array()}, {"total", 0},
-                   {"page", 1}, {"page_size", 0}}.dump()
-            : poison;
+        std::string body = poison;
+        if (body.empty())
+        {
+            if (decoyType == "endpoint")
+                body = Json{{"status", "success"}, {"data", Json::array()},
+                            {"message", "Request processed"},
+                            {"timestamp", NowEpoch()}}.dump();
+            else
+                body = Json{{"status", "success"}, {"data", Json::array()}, {"total", 0},
+                            {"page", 1}, {"page_size", 0}}.dump();
+        }
         response.set_content(body, "application/json; charset=utf-8");
     }
     else if (action == "redirect")
@@ -1415,6 +1923,10 @@ ApiResult List(Database& db, const httplib::Request& request, const Runtime& run
         ? Lower(TrimCopy(request.get_param_value("status"))) : "all";
     if (status != "all" && status != "active" && status != "inactive")
         return Fail(400, "status must be all, active, or inactive");
+    const std::string typeFilter = request.has_param("type")
+        ? Lower(TrimCopy(request.get_param_value("type"))) : "all";
+    if (typeFilter != "all" && typeFilter != "link" && typeFilter != "endpoint")
+        return Fail(400, "type must be all, link, or endpoint");
     const std::string search = request.has_param("search")
         ? Lower(TrimCopy(request.get_param_value("search"))) : std::string();
     if (search.size() > 64)
@@ -1435,6 +1947,9 @@ ApiResult List(Database& db, const httplib::Request& request, const Runtime& run
         if (status == "active" && !active)
             continue;
         if (status == "inactive" && active)
+            continue;
+        if (typeFilter != "all" &&
+            item.value("decoy_type", std::string("link")) != typeFilter)
             continue;
         if (!search.empty())
         {
@@ -1492,9 +2007,21 @@ ApiResult Create(Database& db, const Json& body, const Runtime& runtime)
     std::string action = "log";
     if (body.contains("trigger_action") && !NormalizeAction(body["trigger_action"], action, error))
         return Fail(400, error);
-    if (body.contains("decoy_type") &&
-        (!body["decoy_type"].is_string() || body["decoy_type"].get<std::string>() != "link"))
-        return Fail(400, "decoy_type must be link");
+    std::string decoyType = "link";
+    if (body.contains("decoy_type") && !NormalizeDecoyType(body["decoy_type"], decoyType, error))
+        return Fail(400, error);
+    std::string allowedMethods = "[]";
+    if (body.contains("allowed_methods") &&
+        !NormalizeAllowedMethods(body["allowed_methods"], allowedMethods, error))
+        return Fail(400, error);
+    bool captureBody = decoyType == "endpoint";
+    if (body.contains("capture_body") &&
+        !NormalizeCaptureBody(body["capture_body"], captureBody, error))
+        return Fail(400, error);
+    std::string expectedContentType;
+    if (body.contains("expected_content_type") &&
+        !NormalizeExpectedContentType(body["expected_content_type"], expectedContentType, error))
+        return Fail(400, error);
     std::string description;
     if (body.contains("description") && !NormalizeDescription(body["description"], description, error))
         return Fail(400, error);
@@ -1542,10 +2069,12 @@ ApiResult Create(Database& db, const Json& body, const Runtime& runtime)
     db.Execute(
         "INSERT INTO decoys(name, short_code, decoy_type, hosting, custom_domain_id, "
         "custom_domain, page_path, trigger_action, redirect_url, poison_content, description, "
-        "click_limit, expires_at, paused, property_id, created_at, updated_at) "
-        "VALUES(?, ?, 'link', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        name, shortCode, hosting, customDomainValue,
+        "allowed_methods, capture_body, expected_content_type, click_limit, expires_at, paused, "
+        "property_id, created_at, updated_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        name, shortCode, decoyType, hosting, customDomainValue,
         customDomain, path, action, redirect, poison, description,
+        allowedMethods, captureBody ? 1 : 0, expectedContentType,
         clickLimitValue, expires, paused ? 1 : 0, propertyValue, now, now);
     const std::int64_t id = db.LastInsertId();
     const Json row = db.One("SELECT * FROM decoys WHERE id = ?", id);
@@ -1576,7 +2105,7 @@ ApiResult Update(Database& db, std::int64_t id, const Json& body, const Runtime&
     static const std::set<std::string> recognized{
         "name", "path", "trigger_action", "decoy_type", "description", "redirect_url",
         "poison_content", "click_limit", "expires_at", "is_active", "property_id",
-        "custom_domain_id"};
+        "custom_domain_id", "allowed_methods", "capture_body", "expected_content_type"};
     bool anyRecognized = false;
     for (const auto& item : body.items())
         if (recognized.contains(item.key()))
@@ -1606,6 +2135,10 @@ ApiResult Update(Database& db, std::int64_t id, const Json& body, const Runtime&
     std::string customDomain = row.value("custom_domain", std::string());
     std::string hosting = row.value("hosting", std::string("shared"));
     bool paused = row.value("paused", 0LL) != 0;
+    std::string decoyType = row.value("decoy_type", std::string("link"));
+    std::string allowedMethods = row.value("allowed_methods", std::string("[]"));
+    bool captureBody = row.value("capture_body", 0LL) != 0;
+    std::string expectedContentType = row.value("expected_content_type", std::string());
 
     if (body.contains("name") && !NormalizeName(body["name"], name, error))
         return Fail(400, error);
@@ -1613,9 +2146,23 @@ ApiResult Update(Database& db, std::int64_t id, const Json& body, const Runtime&
         return Fail(400, error);
     if (body.contains("trigger_action") && !NormalizeAction(body["trigger_action"], action, error))
         return Fail(400, error);
-    if (body.contains("decoy_type") &&
-        (!body["decoy_type"].is_string() || body["decoy_type"].get<std::string>() != "link"))
-        return Fail(400, "decoy_type must be link");
+    if (body.contains("decoy_type"))
+    {
+        std::string requestedType;
+        if (!NormalizeDecoyType(body["decoy_type"], requestedType, error))
+            return Fail(400, error);
+        if (requestedType != decoyType)
+            return Fail(400, "decoy_type cannot be changed");
+    }
+    if (body.contains("allowed_methods") &&
+        !NormalizeAllowedMethods(body["allowed_methods"], allowedMethods, error))
+        return Fail(400, error);
+    if (body.contains("capture_body") &&
+        !NormalizeCaptureBody(body["capture_body"], captureBody, error))
+        return Fail(400, error);
+    if (body.contains("expected_content_type") &&
+        !NormalizeExpectedContentType(body["expected_content_type"], expectedContentType, error))
+        return Fail(400, error);
     if (body.contains("description") && !NormalizeDescription(body["description"], description, error))
         return Fail(400, error);
     if (body.contains("redirect_url") && !NormalizeRedirect(body["redirect_url"], redirect, error))
@@ -1681,10 +2228,11 @@ ApiResult Update(Database& db, std::int64_t id, const Json& body, const Runtime&
     db.Execute(
         "UPDATE decoys SET name = ?, hosting = ?, custom_domain_id = ?, custom_domain = ?, "
         "page_path = ?, trigger_action = ?, redirect_url = ?, poison_content = ?, "
-        "description = ?, click_limit = ?, expires_at = ?, paused = ?, property_id = ?, "
-        "updated_at = ? WHERE id = ?",
+        "description = ?, allowed_methods = ?, capture_body = ?, expected_content_type = ?, "
+        "click_limit = ?, expires_at = ?, paused = ?, property_id = ?, updated_at = ? WHERE id = ?",
         name, hosting, customDomainValue, customDomain,
         path, action, redirect, poison, description,
+        allowedMethods, captureBody ? 1 : 0, expectedContentType,
         clickLimitValue, expires, paused ? 1 : 0, propertyValue, now, id);
     InvalidateClickCache(id);
     const Json updated = db.One("SELECT * FROM decoys WHERE id = ?", id);
@@ -1727,8 +2275,25 @@ ApiResult ListDetections(Database& db, const httplib::Request& request, bool sco
     if (request.has_param("kind") && !request.get_param_value("kind").empty())
     {
         kindFilter = Lower(TrimCopy(request.get_param_value("kind")));
-        if (kindFilter != "access" && kindFilter != "test" && kindFilter != "owner")
-            return Fail(400, "kind must be access, test, or owner");
+        if (kindFilter != "access" && kindFilter != "test" && kindFilter != "owner" &&
+            kindFilter != "sensor")
+            return Fail(400, "kind must be access, test, owner, or sensor");
+    }
+    std::string sourceFilter;
+    if (request.has_param("source") && !request.get_param_value("source").empty())
+    {
+        sourceFilter = Lower(TrimCopy(request.get_param_value("source")));
+        if (!ValidSourceToken(sourceFilter))
+            return Fail(400, "Invalid source filter");
+    }
+    std::optional<std::int64_t> minScore;
+    if (request.has_param("min_score") && !request.get_param_value("min_score").empty())
+    {
+        const std::string raw = TrimCopy(request.get_param_value("min_score"));
+        if (raw.empty() || raw.size() > 3 || !DigitsAt(raw, 0, raw.size()) ||
+            std::atoi(raw.c_str()) > 100)
+            return Fail(400, "min_score must be an integer between 0 and 100");
+        minScore = std::atoi(raw.c_str());
     }
     std::string where = " WHERE 1 = 1";
     std::vector<SqlValue> values;
@@ -1741,6 +2306,16 @@ ApiResult ListDetections(Database& db, const httplib::Request& request, bool sco
     {
         where += " AND kind = ?";
         values.push_back(kindFilter);
+    }
+    if (!sourceFilter.empty())
+    {
+        where += " AND source = ?";
+        values.push_back(sourceFilter);
+    }
+    if (minScore)
+    {
+        where += " AND unified_score >= ?";
+        values.push_back(*minScore);
     }
     const Json totalRow = db.OneBound("SELECT COUNT(*) AS count FROM decoy_detections" + where, values);
     const std::int64_t total = totalRow.is_null() ? 0 : totalRow.value("count", 0LL);
@@ -1893,20 +2468,41 @@ ApiResult CreateApiKey(Database& db, const Json& body)
     std::string error;
     if (!body.contains("name") || !NormalizeName(body["name"], name, error))
         return Fail(400, "name must be a non-empty string of at most 100 characters");
-    if (!body.contains("scopes") || !body["scopes"].is_array() || body["scopes"].empty())
-        return Fail(400, "scopes must be a non-empty array");
-    std::set<std::string> scopes;
-    for (const Json& item : body["scopes"])
+    const std::vector<std::string> allowed = AllowedScopes();
+    Json requestedScopes = Json::array();
+    if (body.contains("scopes") && !body["scopes"].is_null())
     {
-        if (!item.is_string() || item.get<std::string>() != "decoy-delivery:write")
-            return Fail(400, "scopes must contain only decoy-delivery:write");
-        scopes.insert(item.get<std::string>());
+        if (!body["scopes"].is_array() || body["scopes"].empty())
+            return Fail(400, "scopes must be a non-empty array");
+        for (const Json& item : body["scopes"])
+        {
+            if (!item.is_string())
+                return Fail(400, "scopes must be strings");
+            const std::string scope = item.get<std::string>();
+            if (std::find(allowed.begin(), allowed.end(), scope) == allowed.end())
+                return Fail(400, "Unsupported scope: " + scope);
+            if (std::find(requestedScopes.begin(), requestedScopes.end(), scope) ==
+                requestedScopes.end())
+                requestedScopes.push_back(scope);
+        }
     }
-    if (!body.contains("property_id") || body["property_id"].is_null())
-        return Fail(400, "property_id is required for decoy-delivery:write");
+    else
+    {
+        requestedScopes = Json::array({"detections:read", "detections:write"});
+    }
+    bool needsProperty = false;
+    for (const Json& scope : requestedScopes)
+    {
+        const std::string value = scope.get<std::string>();
+        if (value == "decoy-delivery:write" || value == "automation:read")
+            needsProperty = true;
+    }
     std::optional<std::int64_t> propertyId;
-    if (!NormalizePropertyId(db, body["property_id"], propertyId, error) || !propertyId)
-        return Fail(400, error.empty() ? "property_id is required for decoy-delivery:write" : error);
+    if (body.contains("property_id") && !body["property_id"].is_null() &&
+        !NormalizePropertyId(db, body["property_id"], propertyId, error))
+        return Fail(400, error);
+    if (needsProperty && !propertyId)
+        return Fail(400, "property_id is required for decoy-delivery:write and automation:read");
     std::string expiresAt;
     if (body.contains("expires_in") && !body["expires_in"].is_null())
     {
@@ -1916,22 +2512,23 @@ ApiResult CreateApiKey(Database& db, const Json& body)
         expiresAt = IsoMs(NowEpoch() + days * 86400);
     }
     const std::string now = NowIso();
-    const std::string token = "sk_live_" + RandomHex(24);
+    const std::string token = "sk_live_" + RandomHex(16);
     const std::string prefix = token.substr(0, 16);
-    const Json storedScopes = Json::array({"decoy-delivery:write"});
+    const SqlValue propertyValue = propertyId ? SqlValue(*propertyId) : SqlValue(nullptr);
     db.Execute(
         "INSERT INTO api_keys(name, key_prefix, key_hash, scopes, property_id, expires_at, "
-        "revoked_at, created_at) VALUES(?, ?, ?, ?, ?, ?, '', ?)",
-        name, prefix, Sha256Hex(token), storedScopes.dump(), *propertyId, expiresAt, now);
+        "revoked_at, last_used_at, created_at) VALUES(?, ?, ?, ?, ?, ?, '', '', ?)",
+        name, prefix, Sha256Hex(token), requestedScopes.dump(), propertyValue, expiresAt, now);
     const std::int64_t id = db.LastInsertId();
     Json result = {
         {"id", id},
         {"name", name},
         {"api_key", token},
         {"key_prefix", prefix},
-        {"scopes", storedScopes},
-        {"property_id", *propertyId},
+        {"scopes", requestedScopes},
+        {"property_id", propertyId ? Json(*propertyId) : Json(nullptr)},
         {"expires_at", expiresAt.empty() ? Json(nullptr) : Json(expiresAt)},
+        {"last_used_at", nullptr},
         {"created_at", now},
     };
     return Ok(result, 201);
@@ -1951,9 +2548,11 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
 {
     int status = 401;
     std::string message = "Invalid API key";
-    const auto key = AuthenticateIngestKey(db, request, status, message);
+    const auto key =
+        AuthenticateApiKey(db, request, "decoy-delivery:write", true, status, message);
     if (!key)
         return Fail(status, message);
+    const std::int64_t keyPropertyId = *key->propertyId;
     if (request.body.size() > kDeliveryBatchBytes)
         return Fail(413, "batch too large");
     if (request.body.empty())
@@ -2096,7 +2695,7 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
     {
         const Json decoy = db.One("SELECT property_id FROM decoys WHERE id = ?", event.decoyId);
         if (decoy.is_null() || IsNullField(decoy, "property_id") ||
-            decoy["property_id"].get<std::int64_t>() != key->propertyId)
+            decoy["property_id"].get<std::int64_t>() != keyPropertyId)
             return Fail(403, "decoy is not assigned to this property");
     }
 
@@ -2139,7 +2738,7 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
         const Json existing = db.One(
             "SELECT id FROM decoy_producer_checkpoints WHERE property_id = ? "
             "AND checkpoint_id = ? AND received_at >= ? LIMIT 1",
-            key->propertyId, checkpoint.checkpointId, dedupeCutoff);
+            keyPropertyId, checkpoint.checkpointId, dedupeCutoff);
         if (!existing.is_null())
         {
             checkpoint.duplicate = true;
@@ -2158,15 +2757,15 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
     {
         const Json minuteRow = db.One(
             "SELECT COUNT(*) AS count FROM decoy_delivery_events "
-            "WHERE property_id = ? AND received_at >= ?", key->propertyId, minuteCutoff);
+            "WHERE property_id = ? AND received_at >= ?", keyPropertyId, minuteCutoff);
         const Json dayRow = db.One(
             "SELECT COUNT(*) AS count FROM decoy_delivery_events "
             "WHERE property_id = ? AND received_at >= ? AND received_at < ?",
-            key->propertyId, todayStart, tomorrowStart);
+            keyPropertyId, todayStart, tomorrowStart);
         if (minuteRow.value("count", 0LL) + newEvents > kReceiptsPerMinute ||
             dayRow.value("count", 0LL) + newEvents > kReceiptsPerDay)
         {
-            IncrementTally(db, key->propertyId, today, "receipt");
+            IncrementTally(db, keyPropertyId, today, "receipt");
             return Fail(429, "receipt rate limit exceeded");
         }
     }
@@ -2174,15 +2773,15 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
     {
         const Json minuteRow = db.One(
             "SELECT COUNT(*) AS count FROM decoy_producer_checkpoints "
-            "WHERE property_id = ? AND received_at >= ?", key->propertyId, minuteCutoff);
+            "WHERE property_id = ? AND received_at >= ?", keyPropertyId, minuteCutoff);
         const Json dayRow = db.One(
             "SELECT COUNT(*) AS count FROM decoy_producer_checkpoints "
             "WHERE property_id = ? AND received_at >= ? AND received_at < ?",
-            key->propertyId, todayStart, tomorrowStart);
+            keyPropertyId, todayStart, tomorrowStart);
         if (minuteRow.value("count", 0LL) + newCheckpoints > kCheckpointsPerMinute ||
             dayRow.value("count", 0LL) + newCheckpoints > kCheckpointsPerDay)
         {
-            IncrementTally(db, key->propertyId, today, "checkpoint");
+            IncrementTally(db, keyPropertyId, today, "checkpoint");
             return Fail(429, "checkpoint rate limit exceeded");
         }
     }
@@ -2195,13 +2794,13 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
             "INSERT INTO decoy_delivery_events(decoy_id, property_id, event_id, delivery_id, "
             "reporter_id, coverage, occurred_at, bucket_day, received_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            event.decoyId, key->propertyId, event.eventId, event.deliveryId, reporterId,
+            event.decoyId, keyPropertyId, event.eventId, event.deliveryId, reporterId,
             coverageJson, event.occurredAt, event.bucketDay, nowIso);
         db.Execute(
             "INSERT INTO decoy_delivery_buckets(decoy_id, property_id, bucket_day, receipts) "
             "VALUES(?, ?, ?, 1) ON CONFLICT(decoy_id, bucket_day) "
             "DO UPDATE SET receipts = receipts + 1",
-            event.decoyId, key->propertyId, event.bucketDay);
+            event.decoyId, keyPropertyId, event.bucketDay);
     }
     for (const Checkpoint& checkpoint : checkpoints)
     {
@@ -2211,7 +2810,7 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
             "INSERT INTO decoy_producer_checkpoints(property_id, checkpoint_id, reporter_id, "
             "offered, dropped_overflow, dropped_stale, failed_flushes, received_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            key->propertyId, checkpoint.checkpointId, reporterId, checkpoint.offered,
+            keyPropertyId, checkpoint.checkpointId, reporterId, checkpoint.offered,
             checkpoint.droppedOverflow, checkpoint.droppedStale, checkpoint.failedFlushes,
             nowIso);
     }
@@ -2232,5 +2831,321 @@ ApiResult IngestDeliveries(Database& db, const httplib::Request& request)
         {"checkpoints_accepted", newCheckpoints},
         {"checkpoints_deduplicated", duplicateCheckpoints},
     });
+}
+
+static bool ParseDetectionTime(const std::string& raw, std::int64_t& epoch)
+{
+    const std::string text = TrimCopy(raw);
+    if (text.empty())
+        return false;
+    std::string normalized;
+    return ParseIsoTimestamp(text, false, epoch, normalized);
+}
+
+ApiResult KeyValidate(Database& db, const httplib::Request& request)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    Json scopes = Json::array();
+    for (const std::string& scope : key->scopes)
+        scopes.push_back(scope);
+    Json property = nullptr;
+    if (key->propertyId)
+    {
+        const Json row = db.One("SELECT id, name FROM properties WHERE id = ?", *key->propertyId);
+        if (!row.is_null())
+            property = {{"id", row["id"]}, {"name", row["name"]}};
+    }
+    const Json row = db.One("SELECT created_at FROM api_keys WHERE id = ?", key->id);
+    return Ok({
+        {"valid", true},
+        {"key_id", key->id},
+        {"name", key->name},
+        {"scopes", scopes},
+        {"property_id", key->propertyId ? Json(*key->propertyId) : Json(nullptr)},
+        {"property", property},
+        {"expires_at", key->expiresAt.empty() ? Json(nullptr) : Json(key->expiresAt)},
+        {"last_used_at", key->lastUsedAt},
+        {"created_at", row.is_null() ? std::string() : row.value("created_at", std::string())},
+    });
+}
+
+ApiResult KeySubmitDetection(Database& db, const httplib::Request& request)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "detections:write", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    const Json body = ReadJsonBody(request);
+    if (!body.is_object())
+        return Fail(400, "Invalid JSON body");
+    if (!body.contains("source") || !body["source"].is_string())
+        return Fail(400, "source is required");
+    const std::string source = Lower(TrimCopy(body["source"].get<std::string>()));
+    if (!ValidSourceToken(source) || source == "decoy_link" || source == "endpoint")
+        return Fail(400, "source must be 1-32 letters, digits, '-', '_', or '.' and not a built-in source");
+    std::string method = "GET";
+    if (body.contains("request_method") && !body["request_method"].is_null())
+    {
+        if (!body["request_method"].is_string())
+            return Fail(400, "request_method must be GET, POST, PUT, DELETE, PATCH, HEAD, or OPTIONS");
+        const std::string rawMethod = Lower(TrimCopy(body["request_method"].get<std::string>()));
+        if (rawMethod != "get" && rawMethod != "post" && rawMethod != "put" &&
+            rawMethod != "delete" && rawMethod != "patch" && rawMethod != "head" &&
+            rawMethod != "options")
+            return Fail(400, "request_method must be GET, POST, PUT, DELETE, PATCH, HEAD, or OPTIONS");
+        method = rawMethod;
+        std::transform(method.begin(), method.end(), method.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    }
+    std::string error;
+    std::string path = "/";
+    if (body.contains("path") && !body["path"].is_null() &&
+        !NormalizePath(body["path"], path, error))
+        return Fail(400, error);
+    std::string userAgent;
+    if (body.contains("user_agent") && !body["user_agent"].is_null())
+    {
+        if (!body["user_agent"].is_string() ||
+            !ValidText(body["user_agent"].get<std::string>(), 512, true, true))
+            return Fail(400, "user_agent must be a single-line string of at most 512 characters");
+        userAgent = CleanText(body["user_agent"].get<std::string>(), 512);
+    }
+    std::int64_t score = 0;
+    if (body.contains("score") || body.contains("threat_score"))
+    {
+        const Json& value = body.contains("score") ? body["score"] : body["threat_score"];
+        if (!PositiveInt(value, score) || score < 0 || score > 100)
+            return Fail(400, "score must be an integer between 0 and 100");
+    }
+    std::string category;
+    if (body.contains("threat_category") && !body["threat_category"].is_null())
+    {
+        if (!body["threat_category"].is_string())
+            return Fail(400, "threat_category must be attacker, bot, scanner, crawler, scraper, legitimate, or empty");
+        category = Lower(TrimCopy(body["threat_category"].get<std::string>()));
+        if (!category.empty() && category != "attacker" && category != "bot" &&
+            category != "scanner" && category != "crawler" && category != "scraper" &&
+            category != "legitimate")
+            return Fail(400, "threat_category must be attacker, bot, scanner, crawler, scraper, legitimate, or empty");
+    }
+    std::string metadata;
+    if (body.contains("metadata") && !body["metadata"].is_null())
+    {
+        metadata = body["metadata"].dump();
+        if (metadata.size() > 4096)
+            return Fail(400, "metadata is too large");
+    }
+    const std::string now = NowIso();
+    const SqlValue propertyValue = key->propertyId ? SqlValue(*key->propertyId) : SqlValue(nullptr);
+    db.Execute(
+        "INSERT INTO decoy_detections(decoy_id, decoy_name, kind, arrival, delivery_id, "
+        "ip_hash, user_agent, method, path, host, created_at, property_id, source, metadata, "
+        "unified_score, threat_category) VALUES(NULL, '', 'sensor', '', '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
+        Sha256Hex("klyro-api-detect:" + request.remote_addr), userAgent, method, path, now,
+        propertyValue, source, metadata, score, category);
+    const std::int64_t id = db.LastInsertId();
+    return Ok({
+        {"id", id},
+        {"accepted", true},
+        {"source", source},
+        {"unified_score", score},
+        {"threat_category", category},
+        {"property_id", key->propertyId ? Json(*key->propertyId) : Json(nullptr)},
+        {"created_at", now},
+    }, 201);
+}
+
+ApiResult KeyListDetections(Database& db, const httplib::Request& request, bool automation,
+                            const Runtime& runtime)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request,
+                                        automation ? "automation:read" : "detections:read",
+                                        automation, status, message);
+    if (!key)
+        return Fail(status, message);
+    const std::int64_t nowEpoch = NowEpoch();
+    std::int64_t untilEpoch = nowEpoch;
+    std::int64_t sinceEpoch = nowEpoch - 86400;
+    if (request.has_param("until") && !request.get_param_value("until").empty() &&
+        !ParseDetectionTime(request.get_param_value("until"), untilEpoch))
+        return Fail(400, "until must be an ISO 8601 timestamp");
+    if (request.has_param("since") && !request.get_param_value("since").empty() &&
+        !ParseDetectionTime(request.get_param_value("since"), sinceEpoch))
+        return Fail(400, "since must be an ISO 8601 timestamp");
+    if (sinceEpoch > untilEpoch)
+        return Fail(400, "since must be earlier than until");
+    if (untilEpoch - sinceEpoch > 31 * 86400)
+        return Fail(400, "since and until cannot span more than 31 days");
+    const int maxLimit = automation ? 50 : 100;
+    int limit = automation ? 20 : 50;
+    if (request.has_param("limit") && !request.get_param_value("limit").empty())
+    {
+        const std::string raw = TrimCopy(request.get_param_value("limit"));
+        if (raw.empty() || raw.size() > 4 || !DigitsAt(raw, 0, raw.size()))
+            return Fail(400, "limit must be an integer between 1 and " + std::to_string(maxLimit));
+        limit = std::atoi(raw.c_str());
+        if (limit < 1 || limit > maxLimit)
+            return Fail(400, "limit must be an integer between 1 and " + std::to_string(maxLimit));
+    }
+    std::optional<std::int64_t> minScore;
+    if (request.has_param("min_score") && !request.get_param_value("min_score").empty())
+    {
+        const std::string raw = TrimCopy(request.get_param_value("min_score"));
+        if (raw.empty() || raw.size() > 3 || !DigitsAt(raw, 0, raw.size()) ||
+            std::atoi(raw.c_str()) > 100)
+            return Fail(400, "min_score must be an integer between 0 and 100");
+        minScore = std::atoi(raw.c_str());
+    }
+    std::string sourceFilter;
+    if (request.has_param("source") && !request.get_param_value("source").empty())
+    {
+        sourceFilter = Lower(TrimCopy(request.get_param_value("source")));
+        if (!ValidSourceToken(sourceFilter))
+            return Fail(400, "Invalid source");
+    }
+    bool includeTests = false;
+    if (request.has_param("include_tests"))
+    {
+        const std::string raw = Lower(TrimCopy(request.get_param_value("include_tests")));
+        if (raw == "true" || raw == "1")
+            includeTests = true;
+        else if (raw == "false" || raw == "0" || raw.empty())
+            includeTests = false;
+        else
+            return Fail(400, "include_tests must be true or false");
+    }
+    std::optional<std::int64_t> cursor;
+    if (request.has_param("cursor") && !request.get_param_value("cursor").empty())
+    {
+        std::int64_t parsed = 0;
+        if (!ParseId(TrimCopy(request.get_param_value("cursor")), parsed))
+            return Fail(400, "cursor is invalid");
+        cursor = parsed;
+    }
+    std::string where = " WHERE created_at >= ? AND created_at < ?";
+    std::vector<SqlValue> values{IsoMs(sinceEpoch), IsoMs(untilEpoch + 1)};
+    if (!includeTests)
+        where += " AND kind != 'test'";
+    if (key->propertyId)
+    {
+        where += " AND property_id = ?";
+        values.push_back(*key->propertyId);
+    }
+    if (sourceFilter == "sensor")
+        where += " AND source NOT IN ('decoy_link', 'endpoint')";
+    else if (!sourceFilter.empty())
+    {
+        where += " AND source = ?";
+        values.push_back(sourceFilter);
+    }
+    if (minScore)
+    {
+        where += " AND unified_score >= ?";
+        values.push_back(*minScore);
+    }
+    if (cursor)
+    {
+        where += " AND id < ?";
+        values.push_back(*cursor);
+    }
+    std::vector<SqlValue> queryValues = values;
+    queryValues.push_back(static_cast<std::int64_t>(limit + 1));
+    Json detections = Json::array();
+    bool hasMore = false;
+    std::int64_t lastId = 0;
+    for (const Json& row : db.RowsBound(
+             "SELECT * FROM decoy_detections" + where + " ORDER BY id DESC LIMIT ?",
+             queryValues))
+    {
+        if (static_cast<int>(detections.size()) >= limit)
+        {
+            hasMore = true;
+            break;
+        }
+        detections.push_back(DetectionJson(row));
+        lastId = row.value("id", 0LL);
+    }
+    Json result = {
+        {"property_id", key->propertyId ? Json(*key->propertyId) : Json(nullptr)},
+        {"since", IsoMs(sinceEpoch)},
+        {"until", IsoMs(untilEpoch)},
+        {"detections", detections},
+        {"has_more", hasMore},
+        {"next_cursor", hasMore && lastId > 0 ? Json(lastId) : Json(nullptr)},
+    };
+    if (automation)
+        result["app_url"] = runtime.publicHost.empty()
+            ? "/admin/detections"
+            : "https://" + runtime.publicHost + "/admin/detections";
+    return Ok(result);
+}
+
+ApiResult KeyConnection(Database& db, const httplib::Request& request, const Runtime& runtime)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "automation:read", true, status, message);
+    if (!key)
+        return Fail(status, message);
+    const Json propertyRow =
+        db.One("SELECT id, name FROM properties WHERE id = ?", *key->propertyId);
+    return Ok({
+        {"property_id", *key->propertyId},
+        {"property_name", propertyRow.is_null()
+             ? std::string() : propertyRow.value("name", std::string())},
+        {"app_url", runtime.publicHost.empty()
+             ? "/admin/detections"
+             : "https://" + runtime.publicHost + "/admin/detections"},
+        {"now", NowIso()},
+        {"api_version", "v1"},
+    });
+}
+
+ApiResult KeyListDomains(Database& db, const httplib::Request& request, const Runtime& runtime)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "domains:read", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    return ListDomains(db, request, runtime);
+}
+
+ApiResult KeyCreateDomain(Database& db, const httplib::Request& request, const Runtime& runtime)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "domains:write", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    return CreateDomain(db, ReadJsonBody(request), runtime);
+}
+
+ApiResult KeyVerifyDomain(Database& db, const httplib::Request& request, std::int64_t id,
+                          const Runtime& runtime)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "domains:write", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    return VerifyDomain(db, id, ReadJsonBody(request), runtime);
+}
+
+ApiResult KeyDeleteDomain(Database& db, const httplib::Request& request, std::int64_t id)
+{
+    int status = 401;
+    std::string message = "Invalid API key";
+    const auto key = AuthenticateApiKey(db, request, "domains:write", false, status, message);
+    if (!key)
+        return Fail(status, message);
+    return DeleteDomain(db, id);
 }
 }

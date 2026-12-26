@@ -1,6 +1,6 @@
 # Accessibility
 
-We aim to keep Klyro usable by people with diverse abilities. Klyro includes a C++ REST API, command-line server, and an OpenGL desktop client. Documentation, API behavior, and graphical controls can all create accessibility barriers.
+We aim to keep Klyro usable by people with diverse abilities. Klyro includes a C++ REST API, command-line server, an admin web console, and an OpenGL desktop client. Documentation, API behavior, and graphical controls can all create accessibility barriers.
 
 ## Standards
 
@@ -20,6 +20,25 @@ The project will:
 - Keep editor undo/redo and copy/paste available through keyboard shortcuts
 - Avoid communicating gameplay state through color alone
 - Preserve text alternatives for informative images
+
+## Web Admin Console
+
+The admin console at `/admin` aims to provide:
+
+- A skip link to the main content and landmark regions for the header,
+  sections navigation, and main content
+- Keyboard-operable buttons, links, action menus, and native modal dialogs with
+  labelled titles, labelled close buttons, and Escape to close
+- Visible focus outlines on interactive controls
+- Labeled form fields with hints, inline validation errors announced with
+  `role="alert"`, and status messages announced through a polite live region
+- Table captions for assistive technology and column headers marked with
+  `scope="col"`
+- Text labels in badges and status chips so state never relies on color alone
+- Reduced-motion support through `prefers-reduced-motion`
+
+The console has not yet had a dedicated screen-reader or keyboard-only audit.
+Report gaps through the accessibility issue template.
 
 ## Desktop Client
 

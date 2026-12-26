@@ -62,4 +62,17 @@ ApiResult CreateApiKey(Database& db, const nlohmann::json& body);
 ApiResult RevokeApiKey(Database& db, std::int64_t id);
 
 ApiResult IngestDeliveries(Database& db, const httplib::Request& request);
+
+// API-key authenticated endpoints. Each function checks the key, its scope and
+// its property binding before it reads or writes data.
+ApiResult KeyValidate(Database& db, const httplib::Request& request);
+ApiResult KeySubmitDetection(Database& db, const httplib::Request& request);
+ApiResult KeyListDetections(Database& db, const httplib::Request& request, bool automation,
+                            const Runtime& runtime);
+ApiResult KeyConnection(Database& db, const httplib::Request& request, const Runtime& runtime);
+ApiResult KeyListDomains(Database& db, const httplib::Request& request, const Runtime& runtime);
+ApiResult KeyCreateDomain(Database& db, const httplib::Request& request, const Runtime& runtime);
+ApiResult KeyVerifyDomain(Database& db, const httplib::Request& request, std::int64_t id,
+                          const Runtime& runtime);
+ApiResult KeyDeleteDomain(Database& db, const httplib::Request& request, std::int64_t id);
 }

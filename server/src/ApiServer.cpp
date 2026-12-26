@@ -601,6 +601,8 @@ std::string EdgeIpHash(const std::string& secret, const std::string& ip)
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
+                   const std::string& adminPage, const std::string& adminCss,
+                   const std::string& adminJs,
                    const std::string& botDetectionScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
                    const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
@@ -635,6 +637,26 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
         response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && (path == "/admin" || path == "/admin/" ||
+                            path.rfind("/admin/", 0) == 0))
+    {
+        if (path == "/admin/assets/admin.css")
+        {
+            response.set_header("Cache-Control", "no-cache");
+            response.set_header("X-Content-Type-Options", "nosniff");
+            response.set_content(adminCss, "text/css; charset=utf-8");
+            return;
+        }
+        if (path == "/admin/assets/admin.js")
+        {
+            response.set_header("Cache-Control", "no-cache");
+            response.set_header("X-Content-Type-Options", "nosniff");
+            response.set_content(adminJs, "text/javascript; charset=utf-8");
+            return;
+        }
+        SendHtmlPage(adminPage, response);
         return;
     }
     if (method == "GET" && path == "/robots.txt")
@@ -704,6 +726,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                               {"create", "/api/v1/admin/decoy-domains"},
                               {"verify", "/api/v1/admin/decoy-domains/:id/verify"}}},
             {"decoyDelivery", "/api/v1/decoy-deliveries"},
+            {"detections", "/api/v1/detections"},
+            {"detect", "/api/v1/detect"},
+            {"domains", "/api/v1/domains"},
+            {"validateKey", "/api/v1/auth/validate-key"},
+            {"automation", {{"connection", "/api/automation/v1/connection"},
+                            {"detections", "/api/automation/v1/detections"}}},
+            {"admin", "/admin"},
             {"properties", "/api/v1/admin/properties"},
             {"apiKeys", "/api/v1/admin/api-keys"},
             {"moderation", "/api/v1/reports"},
@@ -2891,6 +2920,70 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Respond(response, result.status, result.body);
         return;
     }
+    if (method == "POST" && path == "/api/v1/detect")
+    {
+        const Decoys::ApiResult result = Decoys::KeySubmitDetection(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (method == "GET" && path == "/api/v1/detections")
+    {
+        const Decoys::ApiResult result =
+            Decoys::KeyListDetections(db, request, false, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if ((method == "GET" || method == "POST") && path == "/api/v1/auth/validate-key")
+    {
+        const Decoys::ApiResult result = Decoys::KeyValidate(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if ((method == "GET" || method == "POST") && path == "/api/automation/v1/connection")
+    {
+        const Decoys::ApiResult result = Decoys::KeyConnection(db, request, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (method == "GET" && path == "/api/automation/v1/detections")
+    {
+        const Decoys::ApiResult result =
+            Decoys::KeyListDetections(db, request, true, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (path == "/api/v1/domains" || path.rfind("/api/v1/domains/", 0) == 0)
+    {
+        Decoys::ApiResult result;
+        bool handled = true;
+        if (path == "/api/v1/domains" && method == "GET")
+            result = Decoys::KeyListDomains(db, request, decoyRuntime);
+        else if (path == "/api/v1/domains" && method == "POST")
+            result = Decoys::KeyCreateDomain(db, request, decoyRuntime);
+        else if (path.rfind("/api/v1/domains/", 0) == 0)
+        {
+            const std::string rest = path.substr(std::string("/api/v1/domains/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t domainId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/verify" &&
+                method == "POST" && Decoys::ParseId(rest.substr(0, slash), domainId))
+                result = Decoys::KeyVerifyDomain(db, request, domainId, decoyRuntime);
+            else if (slash == std::string::npos && method == "DELETE" &&
+                     Decoys::ParseId(rest, domainId))
+                result = Decoys::KeyDeleteDomain(db, request, domainId);
+            else
+                handled = false;
+        }
+        else
+            handled = false;
+        if (handled)
+        {
+            Respond(response, result.status, result.body);
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
 
     if (path.rfind("/api/v1/admin/decoy", 0) == 0 ||
         path.rfind("/api/v1/admin/properties", 0) == 0 ||
@@ -3028,7 +3121,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             const Decoys::ApiResult result = Decoys::CreateApiKey(db, ReadBody(request));
             if (result.status == 201)
                 Audit(db, auth.id, "create_api_key", "api_keys",
-                      result.body.value("id", 0LL), "decoy-delivery:write");
+                      result.body.value("id", 0LL),
+                      result.body.value("scopes", Json::array()).dump());
             send(result);
             return;
         }
@@ -3162,6 +3256,9 @@ int RunApiServer(const std::string& host, int port,
     std::filesystem::create_directories(assetDirectory);
     const std::string landingPage = LoadWebPage(webDirectory, "index.html");
     const std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
+    const std::string adminPage = LoadWebPage(webDirectory, "admin.html");
+    const std::string adminCss = LoadWebPage(webDirectory, "admin.css");
+    const std::string adminJs = LoadWebPage(webDirectory, "admin.js");
     const std::string botDetectionScript = LoadWebPage(webDirectory, "bot-detection.js");
 
     Database database(databasePath);
@@ -3200,8 +3297,8 @@ int RunApiServer(const std::string& host, int port,
                                     publicBaseUrl, telemetrySecret))
                 return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          botDetectionScript, publicBaseUrl, deviceIdHmacSecret,
-                          telemetrySecret, decoyRuntime, request, response);
+                          adminPage, adminCss, adminJs, botDetectionScript, publicBaseUrl,
+                          deviceIdHmacSecret, telemetrySecret, decoyRuntime, request, response);
         }
         catch (const std::exception& exception)
         {

@@ -46,6 +46,21 @@ def raw_request(base, path, method="GET", body=None, headers=None):
         return error.code, error.read().decode(), error.headers
 
 
+def raw_bytes_request(base, path, method="POST", body=b"", headers=None):
+    data = body if isinstance(body, bytes) else body.encode()
+    request_headers = {"User-Agent": "Python-urllib/3.12"}
+    if headers:
+        request_headers.update(headers)
+    req = urllib.request.Request(
+        base + path, data=data, headers=request_headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3) as response:
+            return response.status, response.read().decode(), response.headers
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(), error.headers
+
+
 def http_raw(port, method, path, headers=None, body=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
@@ -925,6 +940,13 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         status, payload = request(base, "/api/v1")
         assert payload["decoys"]["list"] == "/api/v1/admin/decoys", payload
         assert payload["decoyDelivery"] == "/api/v1/decoy-deliveries", payload
+        assert payload["detections"] == "/api/v1/detections", payload
+        assert payload["detect"] == "/api/v1/detect", payload
+        assert payload["domains"] == "/api/v1/domains", payload
+        assert payload["validateKey"] == "/api/v1/auth/validate-key", payload
+        assert payload["automation"]["connection"] == "/api/automation/v1/connection", payload
+        assert payload["automation"]["detections"] == "/api/automation/v1/detections", payload
+        assert payload["admin"] == "/admin", payload
 
         status, payload = request(base, "/api/v1/admin/properties", "POST", {"name": "Main site"}, tokens[1])
         assert status == 403, (status, payload)
@@ -977,7 +999,11 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         for bad_body in (
             {"name": "Bad action", "path": "/x", "trigger_action": "drop"},
             {"name": "Bad path", "path": "admin/backup.zip"},
-            {"name": "Bad type", "path": "/x", "decoy_type": "endpoint"},
+            {"name": "Bad type", "path": "/x", "decoy_type": "bad"},
+            {"name": "Bad methods", "path": "/x", "decoy_type": "endpoint", "allowed_methods": ["TRACE"]},
+            {"name": "Bad methods type", "path": "/x", "decoy_type": "endpoint", "allowed_methods": "POST"},
+            {"name": "Bad capture", "path": "/x", "decoy_type": "endpoint", "capture_body": "yes"},
+            {"name": "Bad content type", "path": "/x", "decoy_type": "endpoint", "expected_content_type": "text/plain"},
             {"name": "Bad limit", "path": "/x", "click_limit": 0},
             {"name": "Bad limit", "path": "/x", "click_limit": 1000001},
             {"name": "Bad expiry", "path": "/x", "expires_at": "2020-01-01T00:00:00Z"},
@@ -1246,8 +1272,8 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {"events": [], "checkpoints": []})
         assert status == 401, (status, payload)
         status, payload = request(base, "/api/v1/admin/api-keys", "POST",
-                                  {"name": "Bad key", "scopes": ["detections:read"], "property_id": property_id}, tokens[0])
-        assert status == 400, (status, payload)
+                                  {"name": "Bad key", "scopes": ["admin:all"], "property_id": property_id}, tokens[0])
+        assert status == 400 and "Unsupported scope" in payload["error"], (status, payload)
         status, payload = request(base, "/api/v1/admin/api-keys", "POST",
                                   {"name": "Bad key", "scopes": ["decoy-delivery:write"]}, tokens[0])
         assert status == 400, (status, payload)
@@ -1390,6 +1416,483 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
                                   {"events": [{"id": "evt-temp-0002", "decoy_id": main_id}]},
                                   token=revoked_key["api_key"])
         assert status == 401, (status, payload)
+
+        # ---------- Admin web dashboard pages ----------
+        status, body, headers = raw_request(base, "/admin")
+        assert status == 200 and "Klyro | Admin console" in body and "/admin/assets/admin.js" in body, (status, body[:200])
+        assert "/admin/assets/admin.css" in body and 'id="login-form"' in body, body[:400]
+        assert "text/html" in headers.get("content-type", ""), headers
+        for deep_path in ("/admin/", "/admin/decoys", "/admin/detections",
+                          "/admin/verified-agents/detections", "/admin/edge",
+                          "/admin/bot", "/admin/settings/custom-domains",
+                          "/admin/settings/api-keys", "/admin/settings/properties"):
+            status, body, _ = raw_request(base, deep_path)
+            assert status == 200 and "Klyro | Admin console" in body, (deep_path, status, body[:80])
+        status, js_body, headers = raw_request(base, "/admin/assets/admin.js")
+        assert status == 200 and "text/javascript" in headers.get("content-type", ""), (status, headers)
+        assert "function esc(" in js_body and "Authorization" in js_body and "renderDecoys" in js_body, "admin script is missing safety or section code"
+        status, css_body, headers = raw_request(base, "/admin/assets/admin.css")
+        assert status == 200 and "text/css" in headers.get("content-type", "") and "--lime: #d3f36b" in css_body, (status, headers)
+        status, payload = request(base, "/administrator")
+        assert status == 404, (status, payload)
+
+        # ---------- API keys: scopes, defaults, validation, validate-key ----------
+        status, default_key = request(base, "/api/v1/admin/api-keys", "POST",
+                                      {"name": "Default scopes"}, tokens[0])
+        assert status == 201, (status, default_key)
+        default_scopes_key = default_key["api_key"]
+        assert default_key["scopes"] == ["detections:read", "detections:write"], default_key
+        assert default_key["property_id"] is None and default_key["last_used_at"] is None, default_key
+        assert len(default_key["api_key"]) == len("sk_live_") + 32, default_key["api_key"]
+        assert default_key["key_prefix"] == default_key["api_key"][:16], default_key
+        for bad_key in (
+            {"name": "Unknown scope", "scopes": ["admin:all"]},
+            {"name": "No scopes", "scopes": []},
+            {"name": "Automation without property", "scopes": ["automation:read"]},
+            {"name": "Delivery without property", "scopes": ["decoy-delivery:write"]},
+            {"name": "Bad property", "scopes": ["detections:read"], "property_id": 999999},
+            {"name": "", "scopes": ["detections:read"]},
+        ):
+            status, payload = request(base, "/api/v1/admin/api-keys", "POST", bad_key, tokens[0])
+            assert status == 400, (bad_key, status, payload)
+        status, validated = request(base, "/api/v1/auth/validate-key", token=default_scopes_key)
+        assert status == 200 and validated["valid"] is True and validated["key_id"] == default_key["id"], (status, validated)
+        assert validated["scopes"] == ["detections:read", "detections:write"], validated
+        assert validated["property_id"] is None and validated["property"] is None, validated
+        assert validated["last_used_at"] and validated["created_at"], validated
+        status, payload = request(base, "/api/v1/auth/validate-key", token="sk_live_invalid-key")
+        assert status == 401, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoys", token=default_scopes_key)
+        assert status == 401, (status, payload)
+        status, key_rows = request(base, "/api/v1/admin/api-keys", token=tokens[0])
+        default_row = next(item for item in key_rows["items"] if item["id"] == default_key["id"])
+        assert default_row["last_used_at"] and "api_key" not in default_row, default_row
+
+        # Domains via API key (domains:read / domains:write).
+        status, domain_reader_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                                {"name": "Domain reader", "scopes": ["domains:read"]}, tokens[0])
+        assert status == 201 and domain_reader_created["scopes"] == ["domains:read"], (status, domain_reader_created)
+        domain_reader = domain_reader_created["api_key"]
+        status, domain_writer_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                                {"name": "Domain writer", "scopes": ["domains:read", "domains:write"]}, tokens[0])
+        assert status == 201, (status, domain_writer_created)
+        domain_writer = domain_writer_created["api_key"]
+        status, payload = request(base, "/api/v1/domains", token=default_scopes_key)
+        assert status == 403 and "domains:read" in payload["error"], (status, payload)
+        status, domains_list = request(base, "/api/v1/domains", token=domain_reader)
+        assert status == 200 and any(item["domain"] == "pending.klyro.test" for item in domains_list["items"]), domains_list
+        status, payload = request(base, "/api/v1/domains", "POST",
+                                  {"domain": "nope.klyro.test"}, token=domain_reader)
+        assert status == 403, (status, payload)
+        status, api_domain = request(base, "/api/v1/domains", "POST",
+                                     {"domain": "apikey.klyro.test", "record_type": "CNAME"}, token=domain_writer)
+        assert status == 201 and api_domain["verified"] is False, (status, api_domain)
+        status, payload = request(base, f"/api/v1/domains/{api_domain['id']}/verify", "POST",
+                                  {"dns_record": "wrong"}, token=domain_writer)
+        assert status == 400, (status, payload)
+        status, payload = request(base, f"/api/v1/domains/{api_domain['id']}/verify", "POST",
+                                  {"dns_record": api_domain["verification_token"]}, token=domain_writer)
+        assert status == 200 and payload["verified"] is True, (status, payload)
+
+        # Second property keeps endpoint receipts apart from the first property quota.
+        status, second_property = request(base, "/api/v1/admin/properties", "POST", {"name": "API property"}, tokens[0])
+        assert status == 201, (status, second_property)
+        api_property_id = second_property["id"]
+
+        # ---------- Endpoint decoys ----------
+        status, endpoint = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Admin API Honeypot",
+            "path": "/api/v1/admin/users",
+            "trigger_action": "log",
+            "decoy_type": "endpoint",
+            "allowed_methods": ["POST", "PUT"],
+            "capture_body": True,
+            "expected_content_type": "application/json",
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, endpoint)
+        endpoint_id = endpoint["id"]
+        assert endpoint["decoy_type"] == "endpoint", endpoint
+        assert endpoint["allowed_methods"] == ["POST", "PUT"], endpoint
+        assert endpoint["capture_body"] is True and endpoint["expected_content_type"] == "application/json", endpoint
+        assert endpoint["url"] == f"https://{endpoint['short_code']}.d.klyro.test/api/v1/admin/users", endpoint
+        endpoint_host = f"{endpoint['short_code']}.d.klyro.test"
+        ep_base_headers = {"Host": endpoint_host, "User-Agent": "smoke-endpoint-scanner/1.0"}
+
+        # Disallowed methods answer 405 and record no detection.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "GET", headers=ep_base_headers)
+        assert status == 405 and json.loads(body) == {"error": "method not allowed"}, (status, body)
+        # Shared endpoint decoys answer only their exact path.
+        status, body, _ = raw_request(base, "/api/other/path", headers=ep_base_headers)
+        assert status == 404, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{endpoint_id}", token=tokens[0])
+        assert payload["clicks_count"] == 0 and payload["activity"]["recorded_trap_accesses"] == 0, payload
+
+        # Detection 1: SQL injection with auth header.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "POST",
+                                      {"username": "admin", "password": "' OR '1'='1"},
+                                      headers={**ep_base_headers, "Authorization": "Bearer fake-session-token"})
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, eps = request(base, f"/api/v1/admin/decoys/{endpoint_id}/detections", token=tokens[0])
+        assert status == 200 and eps["total"] == 1, eps
+        sqli = eps["items"][0]
+        assert sqli["source"] == "endpoint" and sqli["kind"] == "access" and sqli["method"] == "POST", sqli
+        assert sqli["request_method"] == "POST" and sqli["content_type"] == "application/json", sqli
+        assert sqli["request_body_size"] > 0 and sqli["has_auth_header"] is True, sqli
+        assert sqli["attack_signatures"] == ["sql_injection"], sqli
+        assert sqli["attack_signature_score"] == 50 and sqli["unified_score"] == 70, sqli
+        assert sqli["threat_category"] == "attacker", sqli
+        assert sqli["mitre"]["tactic"]["id"] == "TA0043" and sqli["mitre"]["tactic"]["name"] == "Reconnaissance", sqli["mitre"]
+        assert sqli["mitre"]["techniques"], sqli["mitre"]
+        assert sqli["metadata"]["path"] == "/api/v1/admin/users" and sqli["metadata"]["request_method"] == "POST", sqli["metadata"]
+        assert "' OR '1'='1" in sqli["metadata"]["request_body"], sqli["metadata"]
+        assert sqli["metadata"]["attack_signatures"] == ["sql_injection"], sqli["metadata"]
+        assert sqli["property_id"] == api_property_id and sqli["arrival"] == "unlinked", sqli
+
+        # Detection 2: benign JSON still scores 20 as scanner.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "POST", {"name": "test"}, headers=ep_base_headers)
+        assert status == 200, (status, body)
+        # Detection 3: XSS.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "PUT",
+                                      {"comment": "<script>alert(1)</script>"}, headers=ep_base_headers)
+        assert status == 200, (status, body)
+        # Detection 4: SQL injection plus mass assignment.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "POST",
+                                      {"role": "admin", "q": "1 UNION SELECT * FROM users"}, headers=ep_base_headers)
+        assert status == 200, (status, body)
+        # Detection 5: a large body is stored truncated to 10 KB.
+        large_body = json.dumps({"pad": "A" * 11000, "q": "' OR '1'='1"})
+        status, body, _ = raw_bytes_request(base, "/api/v1/admin/users", "POST", large_body,
+                                            headers={**ep_base_headers, "Content-Type": "application/json"})
+        assert status == 200, (status, body[:120])
+        status, eps = request(base, f"/api/v1/admin/decoys/{endpoint_id}/detections", token=tokens[0])
+        assert eps["total"] == 5, eps["total"]
+        benign = next(item for item in eps["items"] if item["unified_score"] == 20)
+        assert benign["has_auth_header"] is False and benign["attack_signatures"] == [], benign
+        assert benign["attack_signature_score"] == 0 and benign["threat_category"] == "scanner", benign
+        assert benign["metadata"]["request_body"] == '{"name": "test"}', benign["metadata"]
+        xss = next(item for item in eps["items"] if item["attack_signatures"] == ["xss"])
+        assert xss["attack_signature_score"] == 40 and xss["unified_score"] == 60 and xss["threat_category"] == "attacker", xss
+        multi = next(item for item in eps["items"] if len(item["attack_signatures"]) == 2)
+        assert multi["attack_signatures"] == ["sql_injection", "mass_assignment"], multi
+        assert multi["attack_signature_score"] == 70 and multi["unified_score"] == 90, multi
+        large = next(item for item in eps["items"] if item["request_body_size"] == len(large_body.encode()))
+        assert len(large["metadata"]["request_body"]) == 10240, len(large["metadata"]["request_body"])
+        assert large["attack_signatures"] == ["sql_injection"] and large["unified_score"] == 70, large
+
+        # Admin detection filters by source and minimum score.
+        status, filtered_eps = request(base, "/api/v1/admin/decoy-detections?source=endpoint&min_score=40&page_size=200", token=tokens[0])
+        assert status == 200 and filtered_eps["total"] >= 4, filtered_eps["total"]
+        assert all(item["source"] == "endpoint" and item["unified_score"] >= 40 for item in filtered_eps["items"]), filtered_eps["items"][:1]
+        status, payload = request(base, "/api/v1/admin/decoy-detections?min_score=101", token=tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-detections?source=bad%20source", token=tokens[0])
+        assert status == 400, (status, payload)
+
+        # Endpoint field validation and updates.
+        for bad_patch in (
+            {"decoy_type": "link"},
+            {"allowed_methods": ["TRACE"]},
+            {"allowed_methods": "POST"},
+            {"capture_body": "yes"},
+            {"expected_content_type": "text/plain"},
+        ):
+            status, payload = request(base, f"/api/v1/admin/decoys/{endpoint_id}", "PATCH", bad_patch, tokens[0])
+            assert status == 400, (bad_patch, status, payload)
+        status, updated_endpoint = request(base, f"/api/v1/admin/decoys/{endpoint_id}", "PATCH",
+                                           {"allowed_methods": ["GET"], "capture_body": False,
+                                            "expected_content_type": "text/xml"}, tokens[0])
+        assert status == 200, (status, updated_endpoint)
+        assert updated_endpoint["allowed_methods"] == ["GET"] and updated_endpoint["capture_body"] is False, updated_endpoint
+        assert updated_endpoint["expected_content_type"] == "text/xml", updated_endpoint
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "POST", {"x": 1}, headers=ep_base_headers)
+        assert status == 405, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{endpoint_id}", token=tokens[0])
+        assert payload["clicks_count"] == 5, payload["clicks_count"]
+        # GET is allowed now. Capture is off, so URLs and bodies are not stored.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "GET", headers=ep_base_headers)
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, eps = request(base, f"/api/v1/admin/decoys/{endpoint_id}/detections", token=tokens[0])
+        assert eps["total"] == 6, eps["total"]
+        get_detection = eps["items"][0]
+        assert get_detection["method"] == "GET" and get_detection["request_method"] == "GET", get_detection
+        assert get_detection["request_body_size"] == 0 and get_detection["attack_signatures"] == [], get_detection
+        assert get_detection["unified_score"] == 20 and get_detection["threat_category"] == "scanner", get_detection
+        assert get_detection["metadata"]["request_body"] == "", get_detection["metadata"]
+        # Test visits use admin auth plus the test header and are excluded by automation reads.
+        status, body, _ = raw_request(base, "/api/v1/admin/users", "GET", headers={
+            **ep_base_headers, "Authorization": "Bearer " + tokens[0], "X-Klyro-Decoy-Test": "1",
+        })
+        assert status == 200, (status, body)
+        status, eps = request(base, f"/api/v1/admin/decoys/{endpoint_id}/detections?kind=test", token=tokens[0])
+        assert eps["total"] == 1 and eps["items"][0]["kind"] == "test", eps
+
+        # Endpoint with all methods, capture off, default poison response, Discovery tactic.
+        status, poison_endpoint = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Debug Config Endpoint",
+            "path": "/api/debug/config",
+            "decoy_type": "endpoint",
+            "trigger_action": "poison",
+            "capture_body": False,
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, poison_endpoint)
+        assert poison_endpoint["allowed_methods"] == [] and poison_endpoint["expected_content_type"] is None, poison_endpoint
+        assert poison_endpoint["capture_body"] is False, poison_endpoint
+        poison_ep_host = f"{poison_endpoint['short_code']}.d.klyro.test"
+        status, body, _ = raw_request(base, "/api/debug/config", "POST", "' OR '1'='1",
+                                      headers={"Host": poison_ep_host, "Content-Type": "application/json"})
+        poison_json = json.loads(body)
+        assert status == 200 and poison_json["status"] == "success" and poison_json["data"] == [], (status, body)
+        assert poison_json["message"] == "Request processed" and isinstance(poison_json["timestamp"], int), poison_json
+        status, poison_dets = request(base, f"/api/v1/admin/decoys/{poison_endpoint['id']}/detections", token=tokens[0])
+        assert poison_dets["total"] == 1, poison_dets
+        poison_det = poison_dets["items"][0]
+        assert poison_det["attack_signatures"] == [] and poison_det["request_body_size"] == 0, poison_det
+        assert poison_det["unified_score"] == 20 and poison_det["threat_category"] == "scanner", poison_det
+        assert poison_det["mitre"]["tactic"]["id"] == "TA0007" and poison_det["mitre"]["tactic"]["name"] == "Discovery", poison_det["mitre"]
+        assert poison_det["metadata"]["request_body"] == "", poison_det["metadata"]
+
+        # Endpoint with PHP serialization, traversal, and command injection patterns.
+        status, file_endpoint = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "File Export API",
+            "path": "/api/files/export",
+            "decoy_type": "endpoint",
+            "allowed_methods": ["POST"],
+            "capture_body": True,
+            "expected_content_type": "application/x-www-form-urlencoded",
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, file_endpoint)
+        file_host = f"{file_endpoint['short_code']}.d.klyro.test"
+        serialized = 'O:8:"stdClass":2:{s:3:"cmd";s:8:"; whoami";s:4:"path";s:16:"../../etc/passwd";}'
+        status, body, _ = raw_bytes_request(base, "/api/files/export", "POST", serialized, headers={
+            "Host": file_host, "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "smoke-endpoint-scanner/1.0",
+        })
+        assert status == 200, (status, body[:120])
+        status, body, _ = raw_bytes_request(base, "/api/files/export", "POST", "rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH", headers={
+            "Host": file_host, "Content-Type": "application/octet-stream", "User-Agent": "smoke-endpoint-scanner/1.0",
+        })
+        assert status == 200, (status, body[:120])
+        status, file_dets = request(base, f"/api/v1/admin/decoys/{file_endpoint['id']}/detections", token=tokens[0])
+        assert file_dets["total"] == 2, file_dets
+        combo = next(item for item in file_dets["items"] if "php_serialization" in item["attack_signatures"])
+        assert set(combo["attack_signatures"]) == {"command_injection", "path_traversal", "php_serialization"}, combo["attack_signatures"]
+        assert combo["attack_signature_score"] == 100 and combo["unified_score"] == 100 and combo["threat_category"] == "attacker", combo
+        assert combo["mitre"]["tactic"]["id"] == "TA0009" and combo["mitre"]["tactic"]["name"] == "Collection", combo["mitre"]
+        java = next(item for item in file_dets["items"] if item["attack_signatures"] == ["java_serialization"])
+        assert java["attack_signature_score"] == 60 and java["unified_score"] == 80, java
+
+        # Custom-domain endpoint: exact path, XML-only XXE rule, default capture on.
+        status, xml_endpoint = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Custom XML Export Endpoint",
+            "path": "/api/export/report",
+            "decoy_type": "endpoint",
+            "allowed_methods": ["POST"],
+            "expected_content_type": "text/xml",
+            "custom_domain_id": api_domain["id"],
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, xml_endpoint)
+        assert xml_endpoint["hosting"] == "custom" and xml_endpoint["capture_body"] is True, xml_endpoint
+        assert xml_endpoint["url"] == "https://apikey.klyro.test/api/export/report", xml_endpoint
+        xml_endpoint_id = xml_endpoint["id"]
+        xxe_body = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/hosts">]><foo>&xxe;</foo>'
+        status, body, _ = raw_bytes_request(base, "/api/export/report", "POST", xxe_body, headers={
+            "Host": "apikey.klyro.test", "Content-Type": "application/json",
+        })
+        assert status == 200, (status, body[:120])
+        status, body, _ = raw_bytes_request(base, "/api/export/report", "POST", xxe_body, headers={
+            "Host": "apikey.klyro.test", "Content-Type": "text/xml",
+        })
+        assert status == 200, (status, body[:120])
+        status, body, _ = raw_request(base, "/api/other/export", "POST", {"x": 1}, headers={"Host": "apikey.klyro.test"})
+        assert status == 404, (status, body)
+        status, xml_dets = request(base, f"/api/v1/admin/decoys/{xml_endpoint_id}/detections", token=tokens[0])
+        assert xml_dets["total"] == 2, xml_dets
+        not_xml = next(item for item in xml_dets["items"] if item["content_type"] == "application/json")
+        assert not_xml["attack_signatures"] == [] and not_xml["unified_score"] == 20, not_xml
+        xxe = next(item for item in xml_dets["items"] if item["content_type"] == "text/xml")
+        assert xxe["attack_signatures"] == ["xxe"], xxe
+        assert xxe["attack_signature_score"] == 55 and xxe["unified_score"] == 75 and xxe["threat_category"] == "attacker", xxe
+        assert xxe["mitre"]["tactic"]["id"] == "TA0009", xxe["mitre"]
+
+        # Delivery key for the second property, and custom-domain delivery prefixes.
+        status, api_delivery_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                               {"name": "API property writer", "scopes": ["decoy-delivery:write"],
+                                                "property_id": api_property_id}, tokens[0])
+        assert status == 201, (status, api_delivery_created)
+        api_delivery_key = api_delivery_created["api_key"]
+        status, custom_link = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Custom Vault Trap",
+            "path": "/vault/backup.zip",
+            "custom_domain_id": api_domain["id"],
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, custom_link)
+        status, custom_root = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Custom Root Trap",
+            "path": "/",
+            "custom_domain_id": api_domain["id"],
+            "property_id": api_property_id,
+        }, tokens[0])
+        assert status == 201, (status, custom_root)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "api-origin",
+            "events": [
+                {"id": "evt-custom-link-0001", "decoy_id": custom_link["id"], "delivery_id": "dlv-custom-link-0001"},
+                {"id": "evt-custom-root-0001", "decoy_id": custom_root["id"], "delivery_id": "dlv-custom-root-0001"},
+                {"id": "evt-custom-ep-0001", "decoy_id": xml_endpoint_id, "delivery_id": "dlv-custom-ep-0001"},
+            ],
+        }, token=api_delivery_key)
+        assert status == 200 and payload["events_accepted"] == 3, (status, payload)
+
+        status, body, _ = raw_request(base, "/r/dlv-custom-link-0001/vault/backup.zip",
+                                      headers={"Host": "apikey.klyro.test"})
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, body, _ = raw_request(base, "/r/dlv-unknown-1234/vault/backup.zip",
+                                      headers={"Host": "apikey.klyro.test"})
+        assert status == 200, (status, body)
+        status, body, _ = raw_request(base, "/r/dlv-custom-link-0001/unknown/path", headers={"Host": "apikey.klyro.test"})
+        assert status == 404, (status, body)
+        status, body, _ = raw_request(base, "/r/dlv-custom-root-0001/", headers={"Host": "apikey.klyro.test"})
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, body, _ = raw_bytes_request(base, "/r/dlv-custom-ep-0001/api/export/report", "POST", xxe_body, headers={
+            "Host": "apikey.klyro.test", "Content-Type": "text/xml",
+        })
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{custom_link['id']}", token=tokens[0])
+        activity = payload["activity"]
+        assert activity["recorded_trap_accesses"] == 2, activity
+        assert activity["delivered_link_accesses"] == 1 and activity["unmatched_delivery_id_accesses"] == 1, activity
+        status, custom_dets = request(base, f"/api/v1/admin/decoys/{custom_link['id']}/detections", token=tokens[0])
+        delivered = next(item for item in custom_dets["items"] if item["arrival"] == "delivered_link")
+        assert delivered["delivery_id"] == "dlv-custom-link-0001" and delivered["source"] == "decoy_link", delivered
+        assert delivered["decoy_id"] == custom_link["id"], delivered
+        unmatched = next(item for item in custom_dets["items"] if item["arrival"] == "unmatched_delivery_id")
+        assert unmatched["delivery_id"] == "dlv-unknown-1234", unmatched
+        status, endpoint_dets = request(base, f"/api/v1/admin/decoys/{xml_endpoint_id}/detections", token=tokens[0])
+        assert endpoint_dets["total"] == 3, endpoint_dets
+        prefixed_ep = next(item for item in endpoint_dets["items"] if item["arrival"] == "delivered_link")
+        assert prefixed_ep["source"] == "endpoint" and prefixed_ep["delivery_id"] == "dlv-custom-ep-0001", prefixed_ep
+        assert prefixed_ep["attack_signatures"] == ["xxe"] and prefixed_ep["unified_score"] == 75, prefixed_ep
+
+        # ---------- Automation Read API and detection scopes ----------
+        status, automation_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                             {"name": "Automation reader", "scopes": ["automation:read"],
+                                              "property_id": api_property_id}, tokens[0])
+        assert status == 201, (status, automation_created)
+        automation_key = automation_created["api_key"]
+        status, reader_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                         {"name": "Detection reader writer",
+                                          "scopes": ["detections:read", "detections:write"],
+                                          "property_id": api_property_id}, tokens[0])
+        assert status == 201, (status, reader_created)
+        reader_key = reader_created["api_key"]
+
+        status, payload = request(base, "/api/automation/v1/connection", token=reader_key)
+        assert status == 403 and "automation:read" in payload["error"], (status, payload)
+        status, connection = request(base, "/api/automation/v1/connection", token=automation_key)
+        assert status == 200 and connection["property_id"] == api_property_id, (status, connection)
+        assert connection["property_name"] == "API property" and "/admin/detections" in connection["app_url"], connection
+        assert connection["now"] and connection["api_version"] == "v1", connection
+
+        status, payload = request(base, "/api/automation/v1/detections", token=default_scopes_key)
+        assert status == 403 and "automation:read" in payload["error"], (status, payload)
+        status, automation_page = request(base, "/api/automation/v1/detections?limit=50", token=automation_key)
+        assert status == 200 and automation_page["property_id"] == api_property_id, automation_page
+        assert automation_page["since"] and automation_page["until"] and automation_page["app_url"], automation_page
+        auto_items = automation_page["detections"]
+        assert len(auto_items) >= 10 and automation_page["has_more"] is False, (len(auto_items), automation_page["has_more"])
+        assert all(item["property_id"] == api_property_id for item in auto_items), auto_items[:1]
+        assert all(item["kind"] != "test" for item in auto_items), "test visits must be excluded by default"
+        assert not any(item["decoy_name"] == "Admin Backup Trap" for item in auto_items), "other property detections leaked"
+        assert any(item["source"] == "endpoint" and "sql_injection" in item["attack_signatures"] for item in auto_items), auto_items[:1]
+        status, with_tests = request(base, "/api/automation/v1/detections?limit=50&include_tests=true", token=automation_key)
+        assert status == 200 and len(with_tests["detections"]) == len(auto_items) + 1, (len(with_tests["detections"]), len(auto_items))
+        assert any(item["kind"] == "test" for item in with_tests["detections"]), "include_tests must add test visits"
+        status, page_one = request(base, "/api/automation/v1/detections?limit=1", token=automation_key)
+        assert status == 200 and len(page_one["detections"]) == 1 and page_one["has_more"] is True, page_one
+        assert isinstance(page_one["next_cursor"], int) and page_one["next_cursor"] == page_one["detections"][0]["id"], page_one
+        status, page_two = request(base, f"/api/automation/v1/detections?limit=1&cursor={page_one['next_cursor']}", token=automation_key)
+        assert status == 200 and len(page_two["detections"]) == 1, page_two
+        assert page_two["detections"][0]["id"] < page_one["detections"][0]["id"], (page_one, page_two)
+        for bad_query in ("limit=0", "limit=51", "limit=abc", "min_score=101", "since=not-a-date", "cursor=abc",
+                          "since=2026-01-01T00:00:00Z&until=2026-03-01T00:00:00Z",
+                          "since=2026-12-31T00:00:00Z&until=2026-12-01T00:00:00Z"):
+            status, payload = request(base, "/api/automation/v1/detections?" + bad_query, token=automation_key)
+            assert status == 400, (bad_query, status, payload)
+        status, scored = request(base, "/api/automation/v1/detections?min_score=60&source=endpoint", token=automation_key)
+        assert status == 200 and len(scored["detections"]) >= 3, scored
+        assert all(item["unified_score"] >= 60 and item["source"] == "endpoint" for item in scored["detections"]), scored["detections"][:1]
+
+        # Detection read and write scopes.
+        status, payload = request(base, "/api/v1/detections", token=automation_key)
+        assert status == 403 and "detections:read" in payload["error"], (status, payload)
+        status, payload = request(base, "/api/v1/detect", "POST", {"source": "smoke-sensor"}, token=automation_key)
+        assert status == 403 and "detections:write" in payload["error"], (status, payload)
+        status, unbound_sensor = request(base, "/api/v1/detect", "POST", {"source": "smoke-sensor"}, token=default_scopes_key)
+        assert status == 201 and unbound_sensor["accepted"] is True and unbound_sensor["property_id"] is None, (status, unbound_sensor)
+        status, detect_created = request(base, "/api/v1/detect", "POST", {
+            "source": "smoke-sensor",
+            "request_method": "post",
+            "path": "/api/login",
+            "user_agent": "smoke-sensor/1.0",
+            "score": 75,
+            "threat_category": "bot",
+            "metadata": {"case": "smoke", "nested": {"ok": True}},
+        }, token=reader_key)
+        assert status == 201, (status, detect_created)
+        sensor_id = detect_created["id"]
+        assert detect_created["source"] == "smoke-sensor" and detect_created["unified_score"] == 75, detect_created
+        assert detect_created["threat_category"] == "bot" and detect_created["property_id"] == api_property_id, detect_created
+        for bad_detect in (
+            {"source": "smoke-sensor", "score": 101},
+            {"source": "decoy_link"},
+            {"request_method": "GET"},
+            {"source": "smoke-sensor", "request_method": "TRACE"},
+            {"source": "smoke-sensor", "path": "no-slash"},
+            {"source": "smoke-sensor", "threat_category": "wizard"},
+            {"source": "smoke-sensor", "metadata": {"blob": "x" * 5000}},
+        ):
+            status, payload = request(base, "/api/v1/detect", "POST", bad_detect, token=reader_key)
+            assert status == 400, (bad_detect, status, payload)
+        status, payload = request(base, "/api/v1/auth/validate-key", token=automation_key)
+        assert status == 200 and payload["scopes"] == ["automation:read"] and payload["property"]["name"] == "API property", payload
+
+        status, reader_list = request(base, "/api/v1/detections?limit=100&source=sensor", token=reader_key)
+        assert status == 200 and reader_list["property_id"] == api_property_id, reader_list
+        sensor_items = [item for item in reader_list["detections"] if item["kind"] == "sensor"]
+        assert len(sensor_items) == 1 and sensor_items[0]["id"] == sensor_id, sensor_items
+        sensor_item = sensor_items[0]
+        assert sensor_item["decoy_id"] is None and sensor_item["method"] == "POST", sensor_item
+        assert sensor_item["metadata"] == {"case": "smoke", "nested": {"ok": True}}, sensor_item["metadata"]
+        assert sensor_item["unified_score"] == 75 and sensor_item["threat_category"] == "bot", sensor_item
+        assert sensor_item["property_id"] == api_property_id, sensor_item
+        status, reader_endpoint = request(base, "/api/v1/detections?source=endpoint&limit=100", token=reader_key)
+        assert status == 200 and len(reader_endpoint["detections"]) >= 10, len(reader_endpoint["detections"])
+        assert all(item["source"] == "endpoint" and item["property_id"] == api_property_id for item in reader_endpoint["detections"]), reader_endpoint["detections"][:1]
+        status, unbound_list = request(base, "/api/v1/detections?limit=100&include_tests=true", token=default_scopes_key)
+        assert status == 200 and unbound_list["property_id"] is None, unbound_list
+        assert any(item["property_id"] == property_id for item in unbound_list["detections"]), "unbound key must read all properties"
+        assert any(item["id"] == sensor_id for item in unbound_list["detections"]), "unbound key must see sensor reports"
+        assert any(item["id"] == unbound_sensor["id"] for item in unbound_list["detections"]), "unbound sensor report missing"
+        status, admin_sensor = request(base, "/api/v1/admin/decoy-detections?source=smoke-sensor&page_size=200", token=tokens[0])
+        assert status == 200 and admin_sensor["total"] == 2, (status, admin_sensor["total"])
+        admin_sensor_item = next(item for item in admin_sensor["items"] if item["id"] == sensor_id)
+        assert admin_sensor_item["kind"] == "sensor" and admin_sensor_item["metadata"] == {"case": "smoke", "nested": {"ok": True}}, admin_sensor_item
+        status, auto_sensor = request(base, "/api/automation/v1/detections?source=sensor&limit=50", token=automation_key)
+        assert status == 200 and [item["id"] for item in auto_sensor["detections"]] == [sensor_id], auto_sensor["detections"]
+
+        # Domain delete through the API key, and disabled-domain behavior.
+        status, payload = request(base, f"/api/v1/domains/{api_domain['id']}", "DELETE", token=reader_key)
+        assert status == 403, (status, payload)
+        status, payload = request(base, f"/api/v1/domains/{api_domain['id']}", "DELETE", token=domain_writer)
+        assert status == 200 and payload["deleted"] is True, (status, payload)
+        status, domains_after = request(base, "/api/v1/domains", token=domain_reader)
+        assert status == 200 and all(item["id"] != api_domain["id"] for item in domains_after["items"]), domains_after
+        status, body, _ = raw_request(base, "/vault/backup.zip", headers={"Host": "apikey.klyro.test"})
+        assert status == 404, (status, body)
 
         # Deleting a decoy keeps its detections in history without a decoy link.
         status, before_delete = request(base, f"/api/v1/admin/decoys/{main_id}/detections?page_size=200", token=tokens[0])

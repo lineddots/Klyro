@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10120f">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="description" content="Klyro admin console for decoys, detections, verified agents, edge sensor, bot detection, custom domains, and API keys.">
+  <title>Klyro | Admin console</title>
+  <link rel="stylesheet" href="/admin/assets/admin.css">
+  <script src="/admin/assets/admin.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#admin-main">Skip to main content</a>
+
+  <section id="login-view" class="login" aria-labelledby="login-title">
+    <div class="login-card">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 2 21 7v10l-9 5-9-5V7l9-5Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7l5 3v4l-5 3-5-3v-4l5-3Z" fill="currentColor"/></svg>
+        </span>
+        <span>Klyro <span class="brand-sub">Admin</span></span>
+      </a>
+      <p class="eyebrow">Admin console</p>
+      <h1 id="login-title">Sign in to Klyro admin</h1>
+      <p class="muted">Use a Klyro account with the admin role. The session stays in this browser tab.</p>
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button class="btn btn-primary btn-block" type="submit" id="login-submit">Sign in</button>
+      </form>
+      <p class="login-foot"><a href="/">Back to Klyro</a> · <a href="/compare">Compare</a></p>
+    </div>
+  </section>
+
+  <div id="app-view" class="app" hidden>
+    <header class="topbar">
+      <a class="brand" href="/admin" data-link>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 2 21 7v10l-9 5-9-5V7l9-5Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7l5 3v4l-5 3-5-3v-4l5-3Z" fill="currentColor"/></svg>
+        </span>
+        <span>Klyro <span class="brand-sub">Admin</span></span>
+      </a>
+      <div class="topbar-actions">
+        <span id="admin-user" class="muted small"></span>
+        <button type="button" class="btn btn-ghost btn-sm" id="logout-button">Sign out</button>
+      </div>
+    </header>
+    <div class="layout">
+      <nav class="sidebar" aria-label="Admin sections">
+        <div class="nav-group">
+          <p class="nav-title">Protection</p>
+          <a href="/admin" data-link data-route="overview">Overview</a>
+          <a href="/admin/decoys" data-link data-route="decoys">Decoys</a>
+          <a href="/admin/detections" data-link data-route="detections">Detections</a>
+          <a href="/admin/verified-agents" data-link data-route="verified">Verified agents</a>
+          <a href="/admin/edge" data-link data-route="edge">Edge sensor</a>
+          <a href="/admin/bot" data-link data-route="bot">Bot detection</a>
+        </div>
+        <div class="nav-group">
+          <p class="nav-title">Settings</p>
+          <a href="/admin/settings/custom-domains" data-link data-route="domains">Custom domains</a>
+          <a href="/admin/settings/api-keys" data-link data-route="api-keys">API keys</a>
+          <a href="/admin/settings/properties" data-link data-route="properties">Properties</a>
+        </div>
+        <div class="nav-group">
+          <p class="nav-title">Site</p>
+          <a href="/">Main site</a>
+          <a href="/compare">Compare</a>
+        </div>
+      </nav>
+      <main id="admin-main" class="main" tabindex="-1">
+        <div id="view"></div>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

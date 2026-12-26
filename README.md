@@ -28,7 +28,9 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
-- Klyro-owned decoy links: hidden honeypot URLs on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
+- Klyro-owned decoys: hidden honeypot links and API endpoint decoys on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), per-method access rules, request-body capture with attack signatures and MITRE ATT&CK hints, click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
+- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, and bot detection views
+- Scoped Klyro API keys with `detections:read`, `detections:write`, `domains:read`, `domains:write`, `decoy-delivery:write`, and `automation:read`: optional or required property binding, one-time key reveal, expiry, revocation, last-used tracking, key validation, and key-authenticated detection reads, sensor submission, custom domain management, and an Automation Read API
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -229,8 +231,12 @@ release branch with pull requests and the validation check.
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
-| Decoy links | `GET/POST /api/v1/admin/decoys`, `GET/PATCH/DELETE /api/v1/admin/decoys/:id`, `GET /api/v1/admin/decoys/:id/detections`, `GET /api/v1/admin/decoy-detections` |
+| Admin console | `GET /admin`, `GET /admin/*` (static admin console; signs in through the session API) |
+| Decoys (links and endpoints) | `GET/POST /api/v1/admin/decoys`, `GET/PATCH/DELETE /api/v1/admin/decoys/:id`, `GET /api/v1/admin/decoys/:id/detections`, `GET /api/v1/admin/decoy-detections` |
 | Decoy hosting and measurement | `GET/POST /api/v1/admin/decoy-domains`, `POST /api/v1/admin/decoy-domains/:id/verify`, `DELETE /api/v1/admin/decoy-domains/:id`, `GET/POST /api/v1/admin/properties`, `GET/POST /api/v1/admin/api-keys`, `DELETE /api/v1/admin/api-keys/:id`, `POST /api/v1/decoy-deliveries` |
+| Key: custom domains | `GET/POST /api/v1/domains`, `POST /api/v1/domains/:id/verify`, `DELETE /api/v1/domains/:id` (`domains:read`, `domains:write`) |
+| Key: detections | `GET /api/v1/detections` (`detections:read`), `POST /api/v1/detect` (`detections:write`), `GET/POST /api/v1/auth/validate-key` |
+| Automation Read API | `GET /api/automation/v1/connection`, `GET /api/automation/v1/detections` (`automation:read`, property key) |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |
@@ -513,37 +519,68 @@ token matches. Unknown suite names stay unclassified. Handshake classes never
 change the score or the response. Without the secret and headers, handshakes
 stay unclassified. Add verified agent and handshake data to your privacy notice.
 
-Decoy links are honeypot URLs outside the normal visitor journey. A request to
-a decoy URL records a decoy detection, then returns the response set for that
-decoy. Decoys live on the shared decoy domain or on a verified custom domain.
-The shared decoy URL is `https://{short_code}.d.{site hostname}{path}`. Set
-`KLYRO_DECOY_SHARED_DOMAIN` (for example `d.klyro.example`) to use your own
-shared base domain, and point a wildcard DNS record at Klyro. A shared-domain
-decoy answers on every path under its subdomain and stores that single decoy.
-The full URL is in the `url` field. Custom-domain decoys answer only on their
-verified domain at their exact `path`. Requests to other paths on a decoy host
-return 404 and never show the main site. Klyro does not change DNS records or
-issue TLS certificates; terminate TLS for decoy hosts at your reverse proxy.
+### Decoy links and endpoint decoys
 
-Admins create decoys with `POST /api/v1/admin/decoys`. Fields are `name`,
-`path`, `trigger_action` (`log`, `block`, `poison`, or `redirect`), optional
-`description`, `redirect_url`, `poison_content`, `click_limit` (1 to 1,000,000),
-`expires_at` (UTC ISO 8601, or a date that means 00:00 UTC, must be in the
-future), `is_active`, `property_id`, `custom_domain_id`, and `decoy_type`
-(only `link`). Create responses give counts as unavailable.
+Klyro decoys are honeypot links and API endpoint decoys outside the normal
+visitor journey. A request to a decoy records a decoy detection, then returns
+the response set for that decoy. Decoys live on the shared decoy domain or on a
+verified custom domain. The shared decoy URL is
+`https://{short_code}.d.{site hostname}{path}`. Set `KLYRO_DECOY_SHARED_DOMAIN`
+(for example `d.klyro.example`) to use your own shared base domain, and point a
+wildcard DNS record at Klyro. The full URL is in the `url` field.
+
+- A shared-domain **link** decoy answers on every path under its subdomain and
+  stores that single decoy.
+- A shared-domain **endpoint** decoy answers only at its exact `path`; other
+  paths on that shared host return 404.
+- A **custom-domain** decoy answers only on its verified domain at its exact
+  `path`. Requests to other paths on a decoy host return 404 and never show the
+  main site.
+
+Klyro does not change DNS records or issue TLS certificates; terminate TLS for
+decoy hosts at your reverse proxy.
+
+The delivery-ID path prefix `/r/<delivery_id>/` works on shared and custom
+decoys. Klyro removes `/r/<delivery_id>` before it matches the decoy. A shared
+link decoy still answers any remaining path, so
+`https://{short_code}.d.{base}/r/<delivery_id>/` works on shared decoys. For a
+custom decoy with path `/vault/backup.zip`, the prefixed URL is
+`https://{domain}/r/<delivery_id>/vault/backup.zip`; `/r/<delivery_id>/`
+resolves to a decoy whose path is `/`. Endpoint decoys use the prefix before
+their exact path, for example
+`https://{domain}/r/<delivery_id>/api/export/report`. The detection stores the
+raw request path; a retained receipt for that decoy marks the arrival
+`delivered_link` (or `late_delivered_link`), and an unknown delivery ID marks it
+`unmatched_delivery_id` and still reaches the decoy.
+
+Admins create decoys with `POST /api/v1/admin/decoys` or from the admin console.
+Common fields are `name`, `path`, `trigger_action` (`log`, `block`, `poison`, or
+`redirect`), optional `description`, `redirect_url`, `poison_content`,
+`click_limit` (1 to 1,000,000), `expires_at` (UTC ISO 8601, or a date that means
+00:00 UTC, must be in the future), `is_active`, `property_id`, and
+`custom_domain_id`. `decoy_type` is `link` (default) or `endpoint` and cannot
+change after creation. Endpoint fields are `allowed_methods` (array of `GET`,
+`POST`, `PUT`, `DELETE`, `PATCH`; empty allows all), `capture_body` (boolean;
+default true for endpoint decoys), and `expected_content_type` (`null`/`any`,
+`application/json`, `text/xml`, `application/x-www-form-urlencoded`, or
+`multipart/form-data`). Create responses give counts as unavailable.
 `GET /api/v1/admin/decoys` and `GET /api/v1/admin/decoys/:id` add the activity
-counts. The list takes `status` (`all`, `active`, `inactive`), `sort` (`created`,
-`accesses`, `status`), `search` (short code), `page`, and `page_size`. `PATCH`
-updates fields: `is_active: false` pauses and `is_active: true` resumes.
-Read-only keys such as `activity` or `clicks_count` in `POST` or `PATCH` are
-rejected.
+counts. The list takes `status` (`all`, `active`, `inactive`), `type` (`all`,
+`link`, `endpoint`), `sort` (`created`, `accesses`, `status`), `search` (short
+code), `page`, and `page_size`. `PATCH` updates fields: `is_active: false`
+pauses and `is_active: true` resumes. Read-only keys such as `activity` or
+`clicks_count` in `POST` or `PATCH` are rejected.
 
 Decoys are live as soon as they are created. A live decoy answers with its
 configured action: `log` returns 200 `{"status":"ok"}`, `block` returns 403
 `{"error":"access forbidden"}`, `poison` returns 200 with `poison_content` (or
-a generic `{"status":"success","data":[]}` object when it is unset), and
-`redirect` returns 302 with the `Location` header (or 200 `{"status":"ok"}`
-when `redirect_url` is unset). Each decoy object reports `state` (`live`,
+the decoy-type default when it is unset: `{"status":"success","data":[]}` for
+link decoys and `{"status":"success","data":[],"message":"Request processed",
+"timestamp":<unix seconds>}` for endpoint decoys), and `redirect` returns 302
+with the `Location` header (or 200 `{"status":"ok"}` when `redirect_url` is
+unset). An endpoint decoy whose `allowed_methods` list does not include the
+request method returns 405 `{"error":"method not allowed"}` and records no
+detection. Each decoy object reports `state` (`live`,
 `paused`, `expired`, or `click_limit_reached`), `resume_clears`, `clearance`
 (`detection_only`), and `clicks_count`. Hosted decoys are detection only:
 clearance cookies are host-only to the protected site, so a decoy hit never
@@ -556,14 +593,64 @@ refreshes about every 10 seconds, so a busy decoy can record a few extra hits
 before it stops. Deleting a decoy keeps its detections in history with
 `decoy_id: null`.
 
-Decoy detections store the kind (`access`, `test`, or `owner`), arrival source,
-claimed delivery ID, keyed IP hash, truncated user agent, method, path, host,
-and time. Raw IP addresses and query strings are not stored. A request with an
-admin Bearer token is an owner visit. A request with an admin Bearer token and
+Decoy detections store the kind (`access`, `test`, `owner`, or `sensor` for
+API-submitted reports), source (`decoy_link` or `endpoint`; sensor reports keep
+their submitted source), arrival source, claimed delivery ID, keyed IP hash,
+truncated user agent, method, path, host, property ID, and time. Raw IP
+addresses and query strings are not stored. A request with an admin Bearer token
+is an owner visit. A request with an admin Bearer token and
 `X-Klyro-Decoy-Test: 1` is a test trigger. Tests and owner visits are excluded
 from recorded accesses; tests are also excluded from the click limit. Use
 `GET /api/v1/admin/decoys/:id/detections` or `GET /api/v1/admin/decoy-detections`
-(filters `decoy_id`, `kind`, `page`, `page_size`) to read them.
+(filters `decoy_id`, `kind`, `source`, `min_score`, `page`, `page_size`) to read
+them.
+
+### Endpoint decoys
+
+Endpoint decoys record `request_method`, `content_type`, `has_auth_header`
+(the header value is never stored), `request_body_size`, `attack_signatures`,
+`attack_signature_score`, `unified_score`, `threat_category`, `mitre`, and a
+`metadata` object with `path`, `request_method`, `request_body`, and
+`attack_signatures`. Link decoys keep `source: "decoy_link"` with zero scores
+and `mitre: null`.
+
+When `capture_body` is true, Klyro captures bodies only for `POST`, `PUT`,
+`DELETE`, and `PATCH`. The scanner reads up to the first 1 MiB; the stored body
+is the first 10 KB converted to valid UTF-8, with control bytes replaced by
+spaces except tab, CR, and LF and invalid bytes replaced by `?`. `GET` and
+`HEAD` requests never capture bodies, even when capture is on. The
+`request_body_size` field is the full received body size when captured and 0
+otherwise.
+
+| Signature | Points | Rule |
+|---|---|---|
+| `sql_injection` | 50 | SQL fragments such as `' or '1'='1`, `union select`, `; drop `, `waitfor delay`, `xp_cmdshell` |
+| `command_injection` | 60 | Command fragments such as `; whoami`, `| cat `, `$(uname`, `/bin/bash`, `bash -c`, standalone `id` |
+| `xss` | 40 | `<script`, `javascript:`, `onerror=`, `onload=`, or `<iframe` with `srcdoc` |
+| `path_traversal` | 50 | `../`, `..\`, `%2e%2e%2f`, `/etc/passwd`, `c:\windows` |
+| `mass_assignment` | 45 | JSON bodies only: `"role":"admin"`, `"isadmin":true`, `"is_admin":true`, or `"permissions":` |
+| `xxe` | 55 | XML bodies only: `<!DOCTYPE` with `<!ENTITY`, or `SYSTEM` with `file:` or `http:` |
+| `php_serialization` | 60 | `O:` together with `:{` |
+| `java_serialization` | 60 | Body starts with `rO0AB` after optional whitespace |
+
+`expected_content_type` does not reject mismatched requests. The JSON rule runs
+only when the request Content-Type contains `json`; the XML rule runs only when
+it contains `xml`.
+
+`attack_signature_score` is the highest matched weight plus 20 for each extra
+matched signature, capped at 100. `unified_score` is
+`min(100, 20 + attack_signature_score)`. `threat_category` is `attacker` when
+any signature matches and `scanner` otherwise. Klyro assigns a MITRE ATT&CK
+tactic from the path with candidate techniques and confidence `high`: paths with
+`admin`, `backup`, `phpmyadmin`, or `wp-` map to Reconnaissance (`TA0043`);
+`login`, `auth`, `token`, `oauth`, `password`, `signin`, or `session` map to
+Credential Access (`TA0006`); `debug`, `config`, `health`, `status`, `info`,
+`env`, `metrics`, or `internal` map to Discovery (`TA0007`); `export`,
+`download`, `files`, `sql`, `query`, or `users` map to Collection (`TA0009`);
+other paths default to Reconnaissance. The admin rule wins when several tokens
+appear. See [Endpoint decoys](docs/endpoint-decoys.md) for the full signature
+list, technique IDs, and detection examples. Signature checks are lightweight
+decoy heuristics, not a web application firewall.
 
 Custom domains are managed with `GET/POST /api/v1/admin/decoy-domains`. A new
 domain starts `pending` with `dns_records`: the A/CNAME record to the target
@@ -574,7 +661,9 @@ named `_klyro.<domain>` with the domain `verification_token`.
 returns 400 and names the TXT record and token. This confirms the DNS ownership
 record; Klyro does not resolve DNS or issue certificates. Only verified domains
 can host decoys. Deleting a domain keeps its decoys, but they are no longer
-served until they are moved to another domain or shared hosting.
+served until they are moved to another domain or shared hosting. API keys with
+`domains:read` and `domains:write` use the same rules through `/api/v1/domains`;
+see [API keys](docs/api-keys.md).
 
 Each decoy response has an `activity` object. Record counts use
 `count_basis: "retained_detection_records"`: `recorded_trap_accesses` (ordinary
@@ -584,10 +673,43 @@ Read-only fields (`exposure_status`, `trap_containing_responses`,
 written. To measure delivery, create a property with
 `POST /api/v1/admin/properties`, assign the decoy to it with `property_id`, and
 create a server-side API key with `POST /api/v1/admin/api-keys` (`name`,
-`scopes: ["decoy-delivery:write"]`, `property_id`, optional `expires_in` days).
-The full `api_key` (`sk_live_...`) is returned once; Klyro stores only its hash
-and prefix. List keys without secrets at `GET /api/v1/admin/api-keys` and
-revoke one with `DELETE /api/v1/admin/api-keys/:id`.
+`scopes`, optional `property_id`, optional `expires_in` days). Supported scopes
+are `detections:read`, `detections:write`, `domains:read`, `domains:write`,
+`decoy-delivery:write`, and `automation:read`. When `scopes` is omitted, the key
+gets `detections:read` and `detections:write`. `property_id` is required for
+`decoy-delivery:write` and `automation:read` and optional for the other scopes;
+an unbound key with `detections:read` can read detections from all properties,
+while a bound key sees only its property. Keys are `sk_live_` plus 32 hex
+characters; the full `api_key` is returned once and Klyro stores only its hash
+and 16-character prefix. List keys without secrets at
+`GET /api/v1/admin/api-keys` (including `last_used_at`) and revoke one with
+`DELETE /api/v1/admin/api-keys/:id`. `GET /api/v1/auth/validate-key` returns the
+key's scopes and property and updates `last_used_at`. API keys never unlock
+`/api/v1/admin/*`; those routes need an admin session.
+
+Each scope opens its own routes:
+
+- `decoy-delivery:write` (property required): `POST /api/v1/decoy-deliveries`.
+- `detections:read`: `GET /api/v1/detections` with `since`, `until` (default
+  last 24 hours, maximum 31 days), `limit` (1-100, default 50), `cursor`,
+  `min_score`, `source`, and `include_tests` (default false).
+- `detections:write`: `POST /api/v1/detect` accepts `source` (required token,
+  not `decoy_link` or `endpoint`), `request_method`, `path`, `user_agent`,
+  `score` or `threat_score` (0-100), `threat_category` (`attacker`, `bot`,
+  `scanner`, `crawler`, `scraper`, `legitimate`), and `metadata` (up to 4096
+  bytes). Reports are stored as `kind: "sensor"` detections with the key's
+  property, or `property_id: null` for an unbound key.
+- `domains:read` / `domains:write`: `GET/POST /api/v1/domains`,
+  `POST /api/v1/domains/:id/verify`, and `DELETE /api/v1/domains/:id`.
+- `automation:read` (property required): `GET /api/automation/v1/connection`
+  and `GET /api/automation/v1/detections`. These return only the key's
+  property, exclude test visits by default (`include_tests=true` includes
+  them), take `since`, `until` (default 24 hours, maximum 31 days), `limit`
+  (1-50, default 20), `cursor`, `min_score`, and `source`, and return
+  `detections`, `has_more`, `next_cursor`, `property_id`, `since`, `until`, and
+  `app_url`.
+
+See [API keys](docs/api-keys.md) for request and response examples.
 
 Send receipts to `POST /api/v1/decoy-deliveries` with
 `Authorization: Bearer sk_live_...`. A batch holds at most 100 events and
@@ -600,8 +722,10 @@ checkpoints and 32 KiB:
 ```
 
 `delivery_id` defaults to the event `id`; place it in the trap link as
-`https://{short_code}.d.{base}/r/<delivery_id>/`. Retried event and checkpoint
-IDs add nothing for seven days. Decoys must be assigned to the key's property.
+`https://{short_code}.d.{base}/r/<delivery_id>/` on shared decoys, or
+`https://{custom_domain}/r/<delivery_id><path>` on custom decoys (for example
+`/r/<delivery_id>/vault/backup.zip` for the decoy path `/vault/backup.zip`).
+Retried event and checkpoint IDs add nothing for seven days. Decoys must be assigned to the key's property.
 Events must be in the 30 UTC event-day window (a next-day bucket is allowed);
 stale, foreign, and malformed batches are rejected as a whole. New receipt
 pairs are limited to 60 per property per minute and 10,000 per UTC day;
@@ -622,8 +746,54 @@ replayed delivery ID), `host_probe_accesses` (`/robots.txt` or `/sitemap.xml` on
 the decoy host), and `unlinked_accesses`. Add decoy detection and delivery data
 to your privacy notice.
 
+## Admin web console
+
+The backend serves the Klyro admin console at `/admin` from static files in
+`server/web` (`admin.html`, `admin.css`, `admin.js`). Deep links such as
+`/admin/decoys`, `/admin/detections`, `/admin/verified-agents/detections`,
+`/admin/edge`, `/admin/bot`, `/admin/settings/custom-domains`,
+`/admin/settings/api-keys`, and `/admin/settings/properties` all serve the
+console.
+
+Sign in with a Klyro account that has the `admin` role. The console calls the
+same session login API, stores the session token in `sessionStorage` for the tab,
+and sends it as a Bearer token to the admin JSON API. Non-admin accounts are
+refused. The console never accepts API keys for admin routes and stores no API
+key after its one-time reveal dialog.
+
+Pages cover:
+
+- **Overview**: decoy, access, detection, domain, verified agent, edge sensor,
+  and bot detection totals with warning callouts.
+- **Decoys**: filter by status, type, sort, and short code; create or edit
+  links and endpoints; copy URLs; pause, resume, and delete; view activity
+  details.
+- **Detections**: filter by source, kind, minimum score, and decoy; open a
+  detail dialog with body, signatures, scores, MITRE tactic, and metadata.
+- **Verified agents**: Overview, Agents, Handshakes, Detections, and Keys tabs
+  with a 24h/7d/30d period selector and trusted key import.
+- **Edge sensor**: summary tiles, settings form for every config field, and
+  recent requests.
+- **Bot detection**: detection and heartbeat summaries, AI platform counts,
+  tables, and a signals dialog.
+- **Custom domains**: add domains, view and copy DNS records, verify with the
+  TXT value, and delete.
+- **API keys**: create scoped keys with property and expiry, show the full key
+  once with a copy button, and revoke keys.
+- **Properties**: list and create properties.
+
+Dynamic values are escaped before insertion into HTML. The console keeps the
+site Content Security Policy, uses native dialogs with labelled titles, includes
+a skip link and landmarks, and reports status through live regions. See
+[Admin web console docs](docs/admin-dashboard.md) for page details and
+accessibility notes.
+
 ## Contributing and Community
 
+- [Documentation index](docs/README.md)
+- [Admin web console](docs/admin-dashboard.md)
+- [Endpoint decoys](docs/endpoint-decoys.md)
+- [API keys](docs/api-keys.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
