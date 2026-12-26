@@ -37,6 +37,7 @@ int main(int argc, char** argv)
         std::string publicBaseUrl = Environment(
             "PUBLIC_BASE_URL", "https://klyro-production-10d25636.up.railway.app");
         const std::string deviceSecret = Environment("DEVICE_ID_HMAC_SECRET", "");
+        const std::string telemetrySecret = Environment("EDGE_TELEMETRY_SECRET", "");
 
         for (int index = 1; index < argc; ++index)
         {
@@ -70,7 +71,7 @@ int main(int argc, char** argv)
         }
 
         return RunApiServer(host, port, database, migrations, assets, web,
-                            publicBaseUrl, deviceSecret);
+                            publicBaseUrl, deviceSecret, telemetrySecret);
     }
     catch (const std::exception& exception)
     {

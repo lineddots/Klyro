@@ -15,6 +15,7 @@ pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
 add_executable(klyro-backend
     src/main.cpp
     src/ApiServer.cpp
+    src/AgentIdentity.cpp
     src/Database.cpp
     src/EdgeSensor.cpp
 )
@@ -24,6 +25,7 @@ target_link_libraries(klyro-backend
     nlohmann_json::nlohmann_json
     SQLite::SQLite3
     OpenSSL::Crypto
+    OpenSSL::SSL
     Threads::Threads
     PkgConfig::HTTPLIB
 )

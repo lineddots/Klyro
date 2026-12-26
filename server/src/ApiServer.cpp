@@ -1,5 +1,6 @@
 #include "ApiServer.h"
 
+#include "AgentIdentity.h"
 #include "Database.h"
 #include "EdgeSensor.h"
 
@@ -601,6 +602,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& comparisonPage,
                    const std::string& botDetectionScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
+                   const std::string& telemetrySecret,
                    const httplib::Request& request, httplib::Response& response)
 {
     const std::string& path = request.path;
@@ -689,6 +691,11 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                              {"config", "/api/v1/admin/edge/config"},
                              {"requests", "/api/v1/admin/edge/requests"},
                              {"summary", "/api/v1/admin/edge/summary"}}},
+            {"verifiedAgents", {{"overview", "/api/v1/admin/verified-agents/overview"},
+                                 {"agents", "/api/v1/admin/verified-agents/agents"},
+                                 {"handshakes", "/api/v1/admin/verified-agents/handshakes"},
+                                 {"detections", "/api/v1/admin/verified-agents/detections"},
+                                 {"keys", "/api/v1/admin/verified-agents/keys"}}},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -2699,8 +2706,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Json requests = Json::array();
         for (const Json& row : db.Rows(
                  "SELECT id, ip_hash, method, page_path, user_agent, agent, flags, score, "
-                 "verdict, rdns_host, action, mode, created_at, updated_at FROM edge_requests "
-                 "ORDER BY id DESC LIMIT ?", limit))
+                 "verdict, proof_method, delegated, rdns_host, action, mode, handshake_class, "
+                 "created_at, updated_at FROM edge_requests ORDER BY id DESC LIMIT ?", limit))
         {
             Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
             requests.push_back({
@@ -2713,9 +2720,12 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                 {"flags", flags.is_array() ? flags : Json::array()},
                 {"score", row["score"]},
                 {"verdict", row["verdict"]},
+                {"proofMethod", row["proof_method"]},
+                {"delegated", row.value("delegated", 0LL) != 0},
                 {"rdnsHost", row["rdns_host"]},
                 {"action", row["action"]},
                 {"mode", row["mode"]},
+                {"handshakeClass", row["handshake_class"]},
                 {"createdAt", row["created_at"]},
                 {"updatedAt", row["updated_at"]},
             });
@@ -2787,6 +2797,81 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                            {"wouldBlock24h", wouldBlock24h},
                            {"activeClearances", activeClearances},
                            {"agents", agents}});
+        return;
+    }
+
+    if (method == "GET" &&
+        (path == "/api/v1/admin/verified-agents/overview" ||
+         path == "/api/v1/admin/verified-agents/agents" ||
+         path == "/api/v1/admin/verified-agents/handshakes" ||
+         path == "/api/v1/admin/verified-agents/detections"))
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const std::string period = request.has_param("period")
+            ? request.get_param_value("period") : std::string("24h");
+        std::string error;
+        Json report;
+        if (path == "/api/v1/admin/verified-agents/overview")
+            report = AgentIdentity::OverviewReport(db, period, error);
+        else if (path == "/api/v1/admin/verified-agents/agents")
+            report = AgentIdentity::AgentsReport(db, period, error);
+        else if (path == "/api/v1/admin/verified-agents/handshakes")
+            report = AgentIdentity::HandshakesReport(db, period, !telemetrySecret.empty(),
+                                                     error);
+        else
+        {
+            const std::string agent = request.has_param("agent")
+                ? request.get_param_value("agent") : std::string();
+            const std::string verdict = request.has_param("verdict")
+                ? request.get_param_value("verdict") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200) : 50;
+            report = AgentIdentity::DetectionsReport(db, period, agent, verdict, limit,
+                                                     error);
+        }
+        if (!error.empty())
+        {
+            Error(response, 400, error);
+            return;
+        }
+        Success(response, report);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/verified-agents/keys")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        Success(response, AgentIdentity::ListKeys(db));
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/admin/verified-agents/keys")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json body = ReadBody(request);
+        Json result;
+        std::string error;
+        if (!AgentIdentity::ImportKey(db, body, result, error))
+        {
+            Error(response, 400, error.empty() ? "Invalid trusted key" : error);
+            return;
+        }
+        Audit(db, auth.id, "import_verified_agent_key", "agent_keys", 0,
+              result.value("provider", std::string()) + ":" +
+                  result.value("agent", std::string()));
+        Success(response, result, 201);
         return;
     }
 
@@ -2897,7 +2982,8 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& assetDirectory,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
-                 const std::string& deviceIdHmacSecret)
+                 const std::string& deviceIdHmacSecret,
+                 const std::string& telemetrySecret)
 {
     std::filesystem::create_directories(assetDirectory);
     const std::string landingPage = LoadWebPage(webDirectory, "index.html");
@@ -2921,6 +3007,11 @@ int RunApiServer(const std::string& host, int port,
     {
         EdgeSensor::RunVerificationWorker(database, databaseMutex, edgeWorkerStop);
     });
+    std::atomic<bool> trustWorkerStop{false};
+    std::thread trustWorker([&]
+    {
+        AgentIdentity::RunTrustWorker(database, databaseMutex, trustWorkerStop);
+    });
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
@@ -2928,11 +3019,11 @@ int RunApiServer(const std::string& host, int port,
         {
             if (EdgeSensor::Observe(database, request, response,
                                     EdgeIpHash(deviceIdHmacSecret, ClientAddress(request)),
-                                    publicBaseUrl))
+                                    publicBaseUrl, telemetrySecret))
                 return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
                           botDetectionScript, publicBaseUrl, deviceIdHmacSecret,
-                          request, response);
+                          telemetrySecret, request, response);
         }
         catch (const std::exception& exception)
         {
@@ -2953,8 +3044,11 @@ int RunApiServer(const std::string& host, int port,
     std::cout << "Klyro C++ API listening on " << host << ':' << port << '\n';
     const bool listening = server.listen(host.c_str(), port);
     edgeWorkerStop.store(true);
+    trustWorkerStop.store(true);
     if (edgeWorker.joinable())
         edgeWorker.join();
+    if (trustWorker.joinable())
+        trustWorker.join();
     if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';

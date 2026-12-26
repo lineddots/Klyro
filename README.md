@@ -27,6 +27,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
+- Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -226,6 +227,7 @@ release branch with pull requests and the validation check.
 | Crash reports | `POST /api/v1/crash-reports`, `GET /api/v1/admin/crash-reports` |
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
+| Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |
@@ -433,17 +435,19 @@ scripted HTTP clients, empty user agents, headless user agents, Chrome-family
 requests without `Sec-CH-UA`, and browser user agents with a missing or wildcard
 `Accept` header. Unknown tokens are dropped and weak flags count only with a
 strong flag. Only flagged requests are recorded, plus every decision on a
-protected path. Claimed crawlers get a forward-confirmed reverse DNS check in a
-background worker; the result is `verified_crawler`, `agent_impersonation`, or
-`unverified_crawler`. The raw IP address stays only in the pending verification
+protected path. Claimed crawlers wait in a background worker for verification
+(see verified agents below); the result is `verified_crawler`,
+`agent_impersonation`, or `unverified_crawler`. The raw IP address stays only in the pending verification
 queue and is deleted after the check; request rows store a keyed IP hash, the
 method, path, truncated user agent, agent name, flags, score, verdict, and
 action. Admins tune `enabled`, `mode`, `sampleRate`, `protectedPaths`,
-`excludedPrefixes`, and `disabledFlags` with `PUT /api/v1/admin/edge/config`.
+`excludedPrefixes`, `disabledFlags`, and `agentExceptions` with
+`PUT /api/v1/admin/edge/config`.
 The config is cached for 60 seconds and an admin update refreshes it at once.
 The default mode is Monitor with no protected paths, so monitoring never changes
 a response. In Enforce, a protected path needs a valid clearance cookie or a
-recent verified-crawler result for the same IP hash and agent. The website
+verified agent whose category is listed in `agentExceptions` (see verified
+agents below). The website
 script asks `POST /api/v1/edge/clearance` for a 24-hour HttpOnly
 `klyro_edge_clearance` cookie when its initial checks stay below the report
 threshold; that endpoint refuses bots with a score of 20 or more, non-browser
@@ -451,6 +455,60 @@ user agents, and requests without same-origin `Sec-Fetch-Site` and
 `Sec-Fetch-Mode` fetch metadata headers. Bot detection and edge sensor data stay in the Klyro
 database, and admins read edge data through the `/api/v1/admin/edge/*`
 endpoints. Add this collection to your privacy notice.
+
+The verified agents layer checks who claims to be a named crawler. Proof methods
+run strongest first: a Web Bot Auth signature, a Personal Agent Protocol (Poppy)
+delegated session, published IP ranges with forward-confirmed reverse DNS, or
+the user agent claim alone. Each agent request row stores the proof method.
+Admin `agentExceptions` accepts category names: `search`, `assistant`,
+`ai_training`, `link_preview`, `feed_reader`, `uptime`, `seo`, `security`, and
+`other`. A verified agent passes a protected path without a clearance token only
+when its category is listed. A verified agent without a listed category is
+handled like any other untrusted client. A failed proof never passes. A failed
+signature, a failed session, or an IP outside the loaded operator ranges is
+recorded as `agent_impersonation`. It adds the `agent_proof_failed` flag and
+moves the score to at least 85.
+
+Web Bot Auth requests carry `Signature`, `Signature-Input`, and
+`Signature-Agent`. Klyro verifies RFC 9421 Ed25519 signatures when the covered
+components include `@authority` and `signature-agent`, and the tag is
+`web-bot-auth`. Signing keys come from the registered operator key directory
+(Google's `https://agent.bot.goog`), refresh every 12 hours, and old keys are
+removed. Poppy requests carry `Poppy-Session` and `Poppy-Version: 1.0`. Klyro
+checks the delegation JWT (`ES256` or `PS384`) against a trusted Poppy root key,
+checks the delegated key thumbprint and the `ES256` session signature, then
+checks `iss`, `aud` (the public base URL), `htm`, `htu`, the 60-second `iat`
+window, and `ath` when an `Authorization: Bearer` header is present. A valid
+session counts as a signature proof and marks the request `delegated`. Session
+tokens, `sid`, and `sub` are never stored. Trusted Ed25519 keys and Poppy root
+keys can also be imported with `POST /api/v1/admin/verified-agents/keys`; `GET`
+lists them. Published IP range files refresh every 12 hours for Google, Bing,
+DuckDuckGo, Apple, OpenAI, Anthropic, and Perplexity crawlers. An agent with
+loaded ranges needs an IP inside a range and forward-confirmed reverse DNS.
+Other claimed agents use reverse DNS only and record `reverse_dns`. Set
+`KLYRO_TRUST_FETCH=0` to turn off outbound key and range downloads.
+
+The trust report is an admin JSON API with a `period` parameter of `24h`
+(default), `7d`, or `30d`. `GET /api/v1/admin/verified-agents/overview` returns
+request counts for claimed, proven, unproven, and forged identities, a volume
+ranking, and a `detectionsPath` callout when forgeries exist.
+`GET /api/v1/admin/verified-agents/agents` returns one row per agent with its
+category, strongest proof, claimed, proven, unproven, and forged counts, and a
+filtered link for forged rows. Its `warning` field separates
+`no_verifiable_agent_traffic` from `range_sources_unavailable`.
+`GET /api/v1/admin/verified-agents/detections` accepts `agent`, `verdict`, and
+`limit` filters. Claimed agent requests, verified agents, and handshake outliers
+are always recorded, not sampled.
+
+`GET /api/v1/admin/verified-agents/handshakes` reports browser-claimed requests
+whose TLS cipher list is a known non-browser list, grouped by cipher list with
+the request count and distinct address count. This needs TLS handshake data from
+the reverse proxy. Set `EDGE_TELEMETRY_SECRET` and make the proxy send
+`X-Klyro-Edge-Token` with that value and `X-Klyro-TLS-Ciphers` with suite names
+separated by `:`, `,`, or spaces. The backend trusts these headers only when the
+token matches. Unknown suite names stay unclassified. Handshake classes never
+change the score or the response. Without the secret and headers, handshakes
+stay unclassified. Add verified agent and handshake data to your privacy notice.
 
 ## Contributing and Community
 

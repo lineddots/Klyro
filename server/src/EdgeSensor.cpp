@@ -1,5 +1,6 @@
 #include "EdgeSensor.h"
 
+#include "AgentIdentity.h"
 #include "Database.h"
 
 #include <httplib.h>
@@ -37,58 +38,6 @@ using Json = nlohmann::json;
 constexpr int kConfigCacheSeconds = 60;
 constexpr int kVerifiedCrawlerDays = 30;
 
-struct AgentInfo
-{
-    std::string name;
-    bool ai = false;
-    std::vector<std::string> domains;
-};
-
-const std::map<std::string, AgentInfo>& AgentRegistry()
-{
-    static const std::map<std::string, AgentInfo> agents{
-        {"googlebot", {"Googlebot", false, {"googlebot.com", "google.com"}}},
-        {"googleother", {"GoogleOther", false, {"googlebot.com", "google.com"}}},
-        {"google-inspectiontool", {"Google-InspectionTool", false, {"googlebot.com", "google.com"}}},
-        {"storebot-google", {"Storebot-Google", false, {"googlebot.com", "google.com"}}},
-        {"bingbot", {"Bingbot", false, {"search.msn.com"}}},
-        {"duckduckbot", {"DuckDuckBot", false, {"duckduckgo.com"}}},
-        {"duckassistbot", {"DuckAssistBot", true, {"duckduckgo.com"}}},
-        {"baiduspider", {"Baiduspider", false, {"baidu.com", "baidu.com.cn"}}},
-        {"yandexbot", {"YandexBot", false, {"yandex.ru", "yandex.net", "yandex.com"}}},
-        {"applebot", {"Applebot", false, {"applebot.apple.com", "apple.com"}}},
-        {"gptbot", {"GPTBot", true, {"openai.com"}}},
-        {"oai-searchbot", {"OAI-SearchBot", true, {"openai.com"}}},
-        {"chatgpt-user", {"ChatGPT-User", true, {"openai.com"}}},
-        {"claudebot", {"ClaudeBot", true, {"anthropic.com"}}},
-        {"claude-user", {"Claude-User", true, {"anthropic.com"}}},
-        {"claude-searchbot", {"Claude-SearchBot", true, {"anthropic.com"}}},
-        {"anthropic-ai", {"ClaudeBot", true, {"anthropic.com"}}},
-        {"ccbot", {"CCBot", true, {"commoncrawl.org"}}},
-        {"perplexitybot", {"PerplexityBot", true, {"perplexity.ai"}}},
-        {"perplexity-user", {"Perplexity-User", true, {"perplexity.ai"}}},
-        {"bytespider", {"Bytespider", true, {"bytedance.com"}}},
-        {"amazonbot", {"Amazonbot", true, {"amazon.com", "amazonbot.amazon"}}},
-        {"meta-externalagent", {"Meta-ExternalAgent", true, {"facebook.com", "meta.com"}}},
-        {"meta-externalfetcher", {"Meta-ExternalFetcher", true, {"facebook.com", "meta.com"}}},
-        {"facebookexternalhit", {"FacebookExternalHit", false, {"facebook.com", "meta.com"}}},
-        {"twitterbot", {"Twitterbot", false, {"twitter.com", "x.com"}}},
-        {"linkedinbot", {"LinkedInBot", false, {"linkedin.com"}}},
-        {"slackbot", {"Slackbot", false, {"slack.com"}}},
-        {"discordbot", {"Discordbot", false, {"discord.com"}}},
-        {"telegrambot", {"TelegramBot", false, {"telegram.org"}}},
-        {"ahrefsbot", {"AhrefsBot", false, {"ahrefs.com"}}},
-        {"semrushbot", {"SemrushBot", false, {"semrush.com"}}},
-        {"mj12bot", {"MJ12bot", false, {"majestic12.co.uk", "majestic12.com"}}},
-        {"dotbot", {"DotBot", false, {"moz.com"}}},
-        {"petalbot", {"PetalBot", false, {"petalsearch.com", "petalbot.com"}}},
-        {"cohere-ai", {"cohere-ai", true, {"cohere.com"}}},
-        {"mistralai-user", {"MistralAI-User", true, {"mistral.ai"}}},
-        {"youbot", {"YouBot", true, {"you.com"}}},
-    };
-    return agents;
-}
-
 const std::vector<std::string>& ScriptedClientTokens()
 {
     static const std::vector<std::string> tokens{
@@ -121,6 +70,7 @@ const std::map<std::string, int>& EdgeFlagWeights()
         {"headless_ua", 50},
         {"browser_without_client_hints", 35},
         {"browser_accept_mismatch", 10},
+        {"agent_proof_failed", 85},
     };
     return weights;
 }
@@ -281,16 +231,6 @@ bool SecureRequest(const httplib::Request& request, const std::string& publicBas
     return publicBaseUrl.rfind("https://", 0) == 0;
 }
 
-const AgentInfo* MatchAgent(const std::string& lowerUserAgent)
-{
-    for (const auto& entry : AgentRegistry())
-    {
-        if (lowerUserAgent.find(entry.first) != std::string::npos)
-            return &entry.second;
-    }
-    return nullptr;
-}
-
 bool MatchesAnyToken(const std::string& lowerUserAgent,
                      const std::vector<std::string>& tokens)
 {
@@ -298,14 +238,6 @@ bool MatchesAnyToken(const std::string& lowerUserAgent,
         if (lowerUserAgent.find(token) != std::string::npos)
             return true;
     return false;
-}
-
-const AgentInfo* FindAgentByName(const std::string& name)
-{
-    for (const auto& entry : AgentRegistry())
-        if (entry.second.name == name)
-            return &entry.second;
-    return nullptr;
 }
 
 bool ValidPathList(const Json& value, size_t maxItems, size_t maxLength,
@@ -492,21 +424,32 @@ bool HostMatchesDomains(const std::string& host, const std::vector<std::string>&
 }
 
 std::string VerifyCrawler(const std::string& ip, const std::vector<std::string>& domains,
-                          std::string& rdnsHost)
+                          const std::vector<std::string>& ranges, std::string& rdnsHost,
+                          std::string& proofMethod)
 {
+    proofMethod.clear();
 #ifdef _WIN32
     (void)ip;
     (void)domains;
+    (void)ranges;
     rdnsHost.clear();
     return "unverified_crawler";
 #else
+    if (!ranges.empty() && !AgentIdentity::IpInRanges(ip, ranges))
+    {
+        rdnsHost.clear();
+        return "agent_impersonation";
+    }
     const std::string host = ReverseHostname(ip);
     rdnsHost = host;
     if (host.empty())
         return "unverified_crawler";
     if (!HostMatchesDomains(host, domains))
         return "agent_impersonation";
-    return ForwardConfirms(ip, host) ? "verified_crawler" : "agent_impersonation";
+    if (!ForwardConfirms(ip, host))
+        return "agent_impersonation";
+    proofMethod = ranges.empty() ? "reverse_dns" : "ip_range";
+    return "verified_crawler";
 #endif
 }
 
@@ -534,7 +477,7 @@ Classification Classify(const httplib::Request& request, const std::string& path
             flags.push_back(flag);
     };
 
-    const AgentInfo* agent = MatchAgent(userAgent);
+    const AgentIdentity::AgentInfo* agent = AgentIdentity::MatchAgent(userAgent);
     if (rawUserAgent.empty())
         addFlag("empty_user_agent");
     if (agent)
@@ -580,11 +523,7 @@ Classification Classify(const httplib::Request& request, const std::string& path
     result.flags = flags;
     result.score = strong > 0 ? std::min(100, strong + weak) : 0;
     result.agent = agent ? agent->name : std::string();
-    if (agent && std::find(flags.begin(), flags.end(), "known_crawler_ua") != flags.end())
-    {
-        result.claimedAgent = agent->name;
-        result.verdict = "pending";
-    }
+    result.claimedAgent = result.agent;
     return result;
 }
 
@@ -628,7 +567,7 @@ Config LoadConfig(Database& db)
     Config config;
     const Json row = db.One(
         "SELECT enabled, mode, sample_rate, protected_paths, excluded_prefixes, "
-        "disabled_flags, updated_at FROM edge_config WHERE id = 1");
+        "disabled_flags, agent_exceptions, updated_at FROM edge_config WHERE id = 1");
     if (row.is_object())
     {
         config.enabled = row.value("enabled", 1LL) != 0;
@@ -640,6 +579,8 @@ Config LoadConfig(Database& db)
         config.excludedPrefixes = ParseStringList(
             row.value("excluded_prefixes", std::string("[]")));
         config.disabledFlags = ParseStringList(row.value("disabled_flags", std::string("[]")));
+        config.agentExceptions = ParseStringList(
+            row.value("agent_exceptions", std::string("[]")));
         config.updatedAt = row.value("updated_at", std::string());
     }
     else
@@ -667,6 +608,8 @@ Json ConfigJson(const Config& config)
         {"protectedPaths", config.protectedPaths},
         {"excludedPrefixes", config.excludedPrefixes},
         {"disabledFlags", config.disabledFlags},
+        {"agentExceptions", config.agentExceptions},
+        {"agentExceptionCategories", AgentIdentity::AgentCategories()},
         {"updatedAt", config.updatedAt},
         {"configCacheSeconds", kConfigCacheSeconds},
         {"flagWeights", flagWeights},
@@ -683,7 +626,7 @@ bool ApplyConfigUpdate(Database& db, const Json& body, Config& updated, std::str
     }
     static const std::set<std::string> allowedFields{
         "enabled", "mode", "sampleRate", "protectedPaths", "excludedPrefixes",
-        "disabledFlags"};
+        "disabledFlags", "agentExceptions"};
     for (auto it = body.begin(); it != body.end(); ++it)
     {
         if (!allowedFields.contains(it.key()))
@@ -752,16 +695,43 @@ bool ApplyConfigUpdate(Database& db, const Json& body, Config& updated, std::str
         }
         config.disabledFlags = flags;
     }
+    if (body.contains("agentExceptions"))
+    {
+        const std::vector<std::string> categories = AgentIdentity::AgentCategories();
+        if (!body["agentExceptions"].is_array() || body["agentExceptions"].size() > 16)
+        {
+            error = "agentExceptions must be an array of at most 16 categories";
+            return false;
+        }
+        std::vector<std::string> exceptions;
+        for (const Json& item : body["agentExceptions"])
+        {
+            if (!item.is_string() ||
+                std::find(categories.begin(), categories.end(), item.get<std::string>()) ==
+                    categories.end())
+            {
+                error = "agentExceptions contains an unknown category";
+                return false;
+            }
+            if (std::find(exceptions.begin(), exceptions.end(), item.get<std::string>()) ==
+                exceptions.end())
+                exceptions.push_back(item.get<std::string>());
+        }
+        config.agentExceptions = exceptions;
+    }
     const std::string now = CurrentTimestamp();
     db.Execute(
         "INSERT INTO edge_config(id, enabled, mode, sample_rate, protected_paths, "
-        "excluded_prefixes, disabled_flags, updated_at) VALUES(1, ?, ?, ?, ?, ?, ?, ?) "
+        "excluded_prefixes, disabled_flags, agent_exceptions, updated_at) "
+        "VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, mode = excluded.mode, "
         "sample_rate = excluded.sample_rate, protected_paths = excluded.protected_paths, "
         "excluded_prefixes = excluded.excluded_prefixes, "
-        "disabled_flags = excluded.disabled_flags, updated_at = excluded.updated_at",
+        "disabled_flags = excluded.disabled_flags, agent_exceptions = excluded.agent_exceptions, "
+        "updated_at = excluded.updated_at",
         config.enabled, config.mode, config.sampleRate, Json(config.protectedPaths).dump(),
-        Json(config.excludedPrefixes).dump(), Json(config.disabledFlags).dump(), now);
+        Json(config.excludedPrefixes).dump(), Json(config.disabledFlags).dump(),
+        Json(config.agentExceptions).dump(), now);
     config.updatedAt = now;
     {
         std::lock_guard<std::mutex> lock(gConfigMutex);
@@ -778,7 +748,7 @@ bool BrowserLikeUserAgent(const std::string& userAgent)
     const std::string lower = Lower(userAgent);
     if (lower.empty() || lower.find("mozilla/") == std::string::npos)
         return false;
-    if (MatchAgent(lower))
+    if (AgentIdentity::MatchAgent(lower))
         return false;
     if (MatchesAnyToken(lower, ScriptedClientTokens()) ||
         MatchesAnyToken(lower, HeadlessClientTokens()))
@@ -787,7 +757,8 @@ bool BrowserLikeUserAgent(const std::string& userAgent)
 }
 
 bool Observe(Database& db, const httplib::Request& request, httplib::Response& response,
-             const std::string& ipHash, const std::string& publicBaseUrl)
+             const std::string& ipHash, const std::string& publicBaseUrl,
+             const std::string& telemetrySecret)
 {
     try
     {
@@ -799,19 +770,73 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         if (!config.enabled || MatchesPathPolicy(config.excludedPrefixes, path))
             return false;
 
-        const Classification classification = Classify(request, path, config, publicBaseUrl);
+        Classification classification = Classify(request, path, config, publicBaseUrl);
+        const AgentIdentity::ProofAssessment proof = AgentIdentity::AssessRequest(
+            db, request, publicBaseUrl, classification.agent);
+
+        std::string agent = classification.agent;
+        std::string verdict;
+        std::string proofMethod;
+        bool delegated = false;
+        if (proof.verdict == "verified_crawler")
+        {
+            verdict = proof.verdict;
+            agent = proof.agent.empty() ? classification.agent : proof.agent;
+            proofMethod = proof.proofMethod;
+            delegated = proof.delegated;
+        }
+        else if (proof.verdict == "agent_impersonation")
+        {
+            verdict = proof.verdict;
+            agent = proof.agent.empty() ? classification.agent : proof.agent;
+            const bool disabled = std::find(config.disabledFlags.begin(),
+                                            config.disabledFlags.end(),
+                                            "agent_proof_failed") != config.disabledFlags.end();
+            if (!disabled)
+            {
+                classification.flags.push_back("agent_proof_failed");
+                classification.score = std::min(100, classification.score + 85);
+            }
+            classification.score = std::max(classification.score, 85);
+        }
+        else if (proof.verdict == "pending")
+        {
+            verdict = proof.verdict;
+            agent = proof.agent.empty() ? classification.agent : proof.agent;
+        }
+
+        const bool browserClaimed = classification.agent.empty() &&
+            BrowserLikeUserAgent(request.get_header_value("User-Agent"));
+        const AgentIdentity::HandshakeInfo handshake = AgentIdentity::InspectHandshake(
+            request, telemetrySecret, browserClaimed);
+        const bool handshakeOutlier = handshake.handshakeClass == "non_browser";
+
         const bool protectedPath = MatchesPathPolicy(config.protectedPaths, path);
         bool clearanceValid = false;
-        bool verifiedCrawler = false;
+        bool allowedAgent = false;
         if (protectedPath)
         {
             clearanceValid = HasValidClearance(db, request);
-            if (!clearanceValid && !classification.claimedAgent.empty() && !ipHash.empty())
-                verifiedCrawler = IsVerifiedCrawler(db, ipHash, classification.claimedAgent);
+            if (!clearanceValid)
+            {
+                const std::string candidate = verdict == "verified_crawler"
+                    ? agent
+                    : (verdict == "pending" ? classification.agent : std::string());
+                if (!candidate.empty())
+                {
+                    const std::string category = AgentIdentity::CategoryForAgent(candidate);
+                    const bool categoryAllowed = std::find(
+                        config.agentExceptions.begin(), config.agentExceptions.end(),
+                        category) != config.agentExceptions.end();
+                    if (categoryAllowed)
+                        allowedAgent = verdict == "verified_crawler" ||
+                                       IsVerifiedCrawler(db, ipHash, candidate);
+                }
+            }
         }
         std::string action = "allow";
         bool block = false;
-        if (protectedPath && !clearanceValid && !verifiedCrawler)
+        if (protectedPath && !clearanceValid && !allowedAgent)
         {
             if (config.mode == "enforce")
             {
@@ -825,8 +850,11 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         }
 
         const bool suspicious = classification.score > 0;
-        bool record = protectedPath || suspicious;
-        if (record && !protectedPath && !SampleHit(config.sampleRate))
+        const bool agentRelated = !agent.empty() || !verdict.empty() ||
+                                  !classification.agent.empty();
+        bool record = protectedPath || suspicious || agentRelated || handshakeOutlier;
+        if (record && !protectedPath && !agentRelated && !handshakeOutlier &&
+            !SampleHit(config.sampleRate))
             record = false;
         if (!record)
             return false;
@@ -834,13 +862,15 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         const std::string now = CurrentTimestamp();
         db.Execute(
             "INSERT INTO edge_requests(ip_hash, method, page_path, user_agent, agent, "
-            "flags, score, verdict, rdns_host, action, mode, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
+            "flags, score, verdict, proof_method, delegated, rdns_host, action, mode, "
+            "handshake_class, handshake, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
             ipHash, CleanText(request.method, 8), CleanText(path, 512),
-            CleanText(request.get_header_value("User-Agent"), 300), classification.agent,
-            Json(classification.flags).dump(), classification.score, classification.verdict,
-            action, config.mode, now, now);
-        if (!classification.claimedAgent.empty())
+            CleanText(request.get_header_value("User-Agent"), 300), agent,
+            Json(classification.flags).dump(), classification.score, verdict, proofMethod,
+            delegated ? 1 : 0, action, config.mode, handshake.handshakeClass,
+            handshake.handshake, now, now);
+        if (verdict == "pending" && !classification.agent.empty())
         {
             const std::int64_t requestId = db.LastInsertId();
             const std::string ip = CleanText(request.remote_addr, 64);
@@ -848,7 +878,7 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
                 db.Execute(
                     "INSERT INTO edge_verifications(request_id, ip, agent, created_at) "
                     "VALUES(?, ?, ?, ?)",
-                    requestId, ip, classification.claimedAgent, now);
+                    requestId, ip, classification.agent, now);
         }
         if (block)
         {
@@ -904,11 +934,19 @@ void RunVerificationWorker(Database& db, std::mutex& dbMutex, std::atomic<bool>&
             if (stop.load())
                 break;
             std::string rdnsHost;
+            std::string proofMethod;
             std::string verdict = "unverified_crawler";
             try
             {
-                if (const AgentInfo* agent = FindAgentByName(item.agent))
-                    verdict = VerifyCrawler(item.ip, agent->domains, rdnsHost);
+                std::vector<std::string> ranges;
+                {
+                    std::lock_guard<std::mutex> lock(dbMutex);
+                    ranges = AgentIdentity::RangesForAgent(db, item.agent);
+                }
+                if (const AgentIdentity::AgentInfo* agent =
+                        AgentIdentity::FindAgent(item.agent))
+                    verdict = VerifyCrawler(item.ip, agent->domains, ranges, rdnsHost,
+                                            proofMethod);
             }
             catch (...)
             {
@@ -920,9 +958,14 @@ void RunVerificationWorker(Database& db, std::mutex& dbMutex, std::atomic<bool>&
                 const std::string now = CurrentTimestamp();
                 if (verdict == "agent_impersonation")
                     db.Execute(
-                        "UPDATE edge_requests SET verdict = ?, rdns_host = ?, "
-                        "score = MAX(score, 85), updated_at = ? WHERE id = ?",
+                        "UPDATE edge_requests SET verdict = ?, proof_method = '', "
+                        "rdns_host = ?, score = MAX(score, 85), updated_at = ? WHERE id = ?",
                         verdict, rdnsHost, now, item.requestId);
+                else if (verdict == "verified_crawler")
+                    db.Execute(
+                        "UPDATE edge_requests SET verdict = ?, proof_method = ?, "
+                        "rdns_host = ?, updated_at = ? WHERE id = ?",
+                        verdict, proofMethod, rdnsHost, now, item.requestId);
                 else
                     db.Execute(
                         "UPDATE edge_requests SET verdict = ?, rdns_host = ?, updated_at = ? "

@@ -27,6 +27,7 @@ struct Config
     std::vector<std::string> protectedPaths;
     std::vector<std::string> excludedPrefixes;
     std::vector<std::string> disabledFlags;
+    std::vector<std::string> agentExceptions;
     std::string updatedAt;
 };
 
@@ -36,7 +37,8 @@ bool ApplyConfigUpdate(Database& db, const nlohmann::json& body, Config& updated
                        std::string& error);
 // Returns true only when the sensor wrote a blocking response for this request.
 bool Observe(Database& db, const httplib::Request& request, httplib::Response& response,
-             const std::string& ipHash, const std::string& publicBaseUrl);
+             const std::string& ipHash, const std::string& publicBaseUrl,
+             const std::string& telemetrySecret);
 bool BrowserLikeUserAgent(const std::string& userAgent);
 void RunVerificationWorker(Database& db, std::mutex& dbMutex, std::atomic<bool>& stop);
 }
