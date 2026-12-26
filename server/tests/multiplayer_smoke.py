@@ -34,14 +34,6 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
     environment = os.environ.copy()
     environment.pop("KLYRO_PORT", None)
     environment["PORT"] = str(port)
-    webdecoy_property_id = "11111111-2222-3333-4444-555555555555"
-    webdecoy_scanner_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    environment["WEBDECOY_PROPERTY_ID"] = webdecoy_property_id
-    environment["WEBDECOY_SCANNER_ID"] = webdecoy_scanner_id
-    webdecoy_tag = (
-        '<script async src="https://cdn.webdecoy.com/bot-detection/v1/bot-detection.min.js" '
-        f'data-aid="{webdecoy_property_id}" data-sid="{webdecoy_scanner_id}"></script>'
-    )
     process = subprocess.Popen(
         [
             binary,
@@ -72,18 +64,12 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             page = response.read().decode()
             assert response.headers.get_content_type() == "text/html", response.headers
             assert "<title>Klyro | Play and create worlds</title>" in page
-            assert page.count(webdecoy_tag) == 1 and page.index(webdecoy_tag) < page.index("</head>")
-            csp = response.headers.get("Content-Security-Policy", "")
-            assert "script-src 'self' 'unsafe-inline' https://cdn.webdecoy.com" in csp, csp
-            assert "connect-src 'self' https://ingest.webdecoy.com https://api.webdecoy.com" in csp, csp
-            assert "worker-src 'self' blob: chrome:" in csp, csp
 
         with urllib.request.urlopen(base + "/compare", timeout=3) as response:
             page = response.read().decode()
             assert response.headers.get_content_type() == "text/html", response.headers
             assert "<title>Roblox vs Klyro | Feature comparison</title>" in page
             assert "Klyro today" in page
-            assert page.count(webdecoy_tag) == 1 and page.index(webdecoy_tag) < page.index("</head>")
 
         for username in ("first_player", "second_player"):
             status, _ = request(
