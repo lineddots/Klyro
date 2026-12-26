@@ -1,6 +1,7 @@
 #include "EdgeSensor.h"
 
 #include "AgentIdentity.h"
+#include "AiDetections.h"
 #include "Database.h"
 
 #include <httplib.h>
@@ -852,9 +853,20 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         const bool suspicious = classification.score > 0;
         const bool agentRelated = !agent.empty() || !verdict.empty() ||
                                   !classification.agent.empty();
-        bool record = protectedPath || suspicious || agentRelated || handshakeOutlier;
+        const std::string rawUserAgent = request.get_header_value("User-Agent");
+        const std::string refererHeader = request.get_header_value("Referer");
+        const AiDetections::ScraperClassification scraper =
+            AiDetections::ClassifyScraper(rawUserAgent, !refererHeader.empty());
+        const std::string referrerOrigin = AiDetections::OriginFromUrl(refererHeader);
+        const std::string landingPath = CleanText(
+            request.target.empty() ? path : request.target, 512);
+        const AiDetections::ReferralInfo referral =
+            AiDetections::ClassifyReferral(referrerOrigin, landingPath);
+        const bool aiRelated = scraper.matched || referral.matched();
+        bool record = protectedPath || suspicious || agentRelated || handshakeOutlier ||
+                      aiRelated;
         if (record && !protectedPath && !agentRelated && !handshakeOutlier &&
-            !SampleHit(config.sampleRate))
+            !aiRelated && !SampleHit(config.sampleRate))
             record = false;
         if (!record)
             return false;
@@ -863,13 +875,18 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         db.Execute(
             "INSERT INTO edge_requests(ip_hash, method, page_path, user_agent, agent, "
             "flags, score, verdict, proof_method, delegated, rdns_host, action, mode, "
-            "handshake_class, handshake, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
+            "handshake_class, handshake, created_at, updated_at, ai_scraper_name, "
+            "ai_scraper_operator, ai_scraper_category, ai_scraper_score, "
+            "ai_scraper_confidence, referrer_origin, landing_path, llm_platform, "
+            "llm_category, llm_referral_signal) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ipHash, CleanText(request.method, 8), CleanText(path, 512),
-            CleanText(request.get_header_value("User-Agent"), 300), agent,
+            CleanText(rawUserAgent, 300), agent,
             Json(classification.flags).dump(), classification.score, verdict, proofMethod,
             delegated ? 1 : 0, action, config.mode, handshake.handshakeClass,
-            handshake.handshake, now, now);
+            handshake.handshake, now, now, scraper.name, scraper.operatorName,
+            scraper.category, scraper.score, scraper.confidence, referrerOrigin,
+            landingPath, referral.platform, referral.category, referral.signal);
         if (verdict == "pending" && !classification.agent.empty())
         {
             const std::int64_t requestId = db.LastInsertId();

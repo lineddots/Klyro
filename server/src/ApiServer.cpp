@@ -1,6 +1,7 @@
 #include "ApiServer.h"
 
 #include "AgentIdentity.h"
+#include "AiDetections.h"
 #include "Database.h"
 #include "Decoys.h"
 #include "EdgeSensor.h"
@@ -461,12 +462,57 @@ int BotFlagWeight(const std::string& flag)
         {"ai_writing_extension", 10},
         {"ai_other_signal", 8},
         {"mutation_observer_modified", 5},
+        {"claude_extension", 15},
+        {"chatgpt_extension", 15},
+        {"copilot_extension", 15},
+        {"gemini_extension", 15},
+        {"perplexity_extension", 15},
+        {"monica_extension", 10},
+        {"jasper_extension", 10},
+        {"writesonic_extension", 10},
+        {"merlin_extension", 10},
+        {"sider_extension", 10},
+        {"maxai_extension", 10},
+        {"generic_ai_extension", 8},
+        {"ai_context_menu", 8},
+        {"modified_mutation_observer", 5},
+        {"wrapped_fetch", 0},
+        {"wrapped_xhr", 0},
+        {"ghost_clicks", 45},
+        {"instant_clicks", 30},
+        {"clicks_no_pre_movement", 25},
         {"extension_click", 40},
         {"extension_click_ratio", 25},
         {"honeypot", 60},
     };
     const auto found = weights.find(flag);
     return found == weights.end() ? 0 : found->second;
+}
+
+bool IsKnownBotFlag(const std::string& flag)
+{
+    static const std::set<std::string> knownFlags{
+        "webdriver", "automation_framework", "headless", "ai_crawler",
+        "mouse_low_count", "mouse_linear_path", "mouse_constant_velocity",
+        "mouse_instant_movements", "mouse_grid_aligned", "click_instant",
+        "click_no_pre_move", "click_ghost", "scroll_constant_speed",
+        "synthetic_mouse_move", "synthetic_click", "webgl_software",
+        "webgl_no_unmasked", "webgl_unavailable", "webgl_low_extensions",
+        "audio_zero", "audio_mocked", "audio_unavailable", "audio_timeout",
+        "canvas_unavailable", "canvas_blocked", "cdp_artifact",
+        "messagechannel_failure", "chrome_missing_object", "chrome_missing_app",
+        "chrome_missing_loadtimes", "permission_inconsistency",
+        "iframe_webdriver_true", "iframe_no_chrome", "iframe_other_mismatch",
+        "ai_extension_assistant", "ai_writing_extension", "ai_other_signal",
+        "mutation_observer_modified", "claude_extension", "chatgpt_extension",
+        "copilot_extension", "gemini_extension", "perplexity_extension",
+        "monica_extension", "jasper_extension", "writesonic_extension",
+        "merlin_extension", "sider_extension", "maxai_extension",
+        "generic_ai_extension", "ai_context_menu", "modified_mutation_observer",
+        "wrapped_fetch", "wrapped_xhr", "ghost_clicks", "instant_clicks",
+        "clicks_no_pre_movement", "extension_click", "extension_click_ratio",
+        "honeypot"};
+    return knownFlags.contains(flag);
 }
 
 bool IsWeakBotFlag(const std::string& flag)
@@ -511,32 +557,6 @@ bool ValidBotPagePath(const Json& value)
 {
     return ValidText(value, 512, false, true) &&
            value.get<std::string>().rfind("/", 0) == 0;
-}
-
-std::string ClassifyBotAiPlatform(const std::string& referrerOrigin,
-                                  const std::string& landingPath)
-{
-    std::string text = referrerOrigin + " " + landingPath;
-    std::transform(text.begin(), text.end(), text.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    static const std::vector<std::pair<const char*, std::vector<const char*>>> platforms{
-        {"ChatGPT", {"chatgpt.com", "chat.openai.com", "chatgpt", "openai"}},
-        {"Perplexity", {"perplexity.ai", "perplexity"}},
-        {"Google Gemini", {"gemini.google.com", "gemini"}},
-        {"Claude", {"claude.ai", "claude"}},
-        {"DeepSeek", {"deepseek.com", "deepseek"}},
-        {"Microsoft Copilot", {"copilot.microsoft.com", "copilot"}},
-        {"You.com", {"you.com"}},
-        {"Phind", {"phind.com", "phind"}},
-        {"Kagi", {"kagi.com", "kagi"}},
-        {"Meta AI", {"meta.ai"}},
-        {"Grok", {"grok.com", "x.ai", "grok"}},
-    };
-    for (const auto& [platform, needles] : platforms)
-        for (const char* needle : needles)
-            if (text.find(needle) != std::string::npos)
-                return platform;
-    return {};
 }
 
 void SendHtmlPage(const std::string& page, httplib::Response& response)
@@ -710,6 +730,11 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                {"detections", "/api/v1/admin/bot/detections"},
                                {"heartbeats", "/api/v1/admin/bot/heartbeats"},
                                {"summary", "/api/v1/admin/bot/summary"}}},
+            {"aiDetections", {{"summary", "/api/v1/admin/ai/summary"},
+                              {"scrapers", "/api/v1/admin/ai/scrapers"},
+                              {"referrals", "/api/v1/admin/ai/referrals"},
+                              {"traffic", "/api/v1/admin/ai/traffic"},
+                              {"detections", "/api/v1/admin/ai/detections"}}},
             {"edgeSensor", {{"clearance", "/api/v1/edge/clearance"},
                              {"config", "/api/v1/admin/edge/config"},
                              {"requests", "/api/v1/admin/edge/requests"},
@@ -2421,13 +2446,30 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             return;
         }
         const std::string landingPath = landingValue.get<std::string>();
-        const std::string platform = ClassifyBotAiPlatform(referrerOrigin, landingPath);
+        const std::string pagePath = pageValue.get<std::string>();
+        const AiDetections::ReferralInfo referral =
+            AiDetections::ClassifyReferral(referrerOrigin, landingPath);
+        const std::string landingPage =
+            AiDetections::LandingPageFromPath(landingPath, pagePath);
+        const std::string now = Now();
+        std::string likelyPlatform;
+        const bool hasCampaignTags = landingPath.find('?') != std::string::npos;
+        if (!referral.matched() && referrerOrigin.empty() && !hasCampaignTags)
+            likelyPlatform = AiDetections::LikelyPlatformForFetch(
+                db, landingPage, body["sessionId"].get<std::string>(), now);
         db.Execute("INSERT OR IGNORE INTO bot_heartbeats(session_id, page_path, "
-                   "referrer_origin, landing_path, ai_platform, created_at) "
-                   "VALUES(?, ?, ?, ?, ?, ?)",
-                   body["sessionId"].get<std::string>(), pageValue.get<std::string>(),
-                   referrerOrigin, landingPath, platform, Now());
-        Success(response, {{"received", true}, {"aiPlatform", platform}});
+                   "referrer_origin, landing_path, ai_platform, ai_category, "
+                   "referral_signal, landing_page, likely_platform, created_at) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   body["sessionId"].get<std::string>(), pagePath,
+                   referrerOrigin, landingPath, referral.platform, referral.category,
+                   referral.signal, landingPage, likelyPlatform, now);
+        Success(response, {{"received", true},
+                           {"aiPlatform", referral.platform},
+                           {"aiCategory", referral.category},
+                           {"referralSignal", referral.signal},
+                           {"landingPage", landingPage},
+                           {"likelyPlatform", likelyPlatform}});
         return;
     }
 
@@ -2460,24 +2502,90 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         std::vector<std::string> flags;
         for (const Json& flag : body["flags"])
         {
-            if (!flag.is_string() || BotFlagWeight(flag.get<std::string>()) == 0)
+            if (!flag.is_string() || !IsKnownBotFlag(flag.get<std::string>()))
             {
                 Error(response, 400, "Invalid bot detection");
                 return;
             }
             flags.push_back(flag.get<std::string>());
         }
-        const int score = BotDetectionScore(flags);
+        const Json referrerCandidate = body.contains("referrerOrigin")
+            ? body["referrerOrigin"]
+            : (signalsValue.contains("referrerOrigin") ? signalsValue["referrerOrigin"] : Json(""));
+        const Json landingCandidate = body.contains("landingPath")
+            ? body["landingPath"]
+            : (signalsValue.contains("landingPath") ? signalsValue["landingPath"] : Json(""));
+        if (!ValidText(referrerCandidate, 256, true, true) ||
+            !ValidText(landingCandidate, 512, true, true))
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const std::string referrerOrigin = referrerCandidate.get<std::string>();
+        const std::string landingPath = landingCandidate.get<std::string>();
+        if (!referrerOrigin.empty() && referrerOrigin.rfind("https://", 0) != 0 &&
+            referrerOrigin.rfind("http://", 0) != 0)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const int flagsScore = BotDetectionScore(flags);
+        const int formScore = AiDetections::FormAnalysisScore(signalsValue);
+        const int score = std::min(100, flagsScore + formScore);
+        const AiDetections::AutomationResult automation =
+            AiDetections::ClassifyClientAutomation(flags, signalsValue, flagsScore, formScore);
+        const std::string agent = AiDetections::DetectAgent(signalsValue);
+        const std::string userAgent = signalsValue.contains("userAgent") &&
+                signalsValue["userAgent"].is_string()
+            ? signalsValue["userAgent"].get<std::string>() : std::string();
+        const AiDetections::ScraperClassification scraper =
+            AiDetections::ClassifyScraper(userAgent, !referrerOrigin.empty());
+        const AiDetections::ReferralInfo referral =
+            AiDetections::ClassifyReferral(referrerOrigin, landingPath);
+        const std::string threatLevel = AiDetections::ThreatLevel(score);
         const std::string now = Now();
         db.Execute("INSERT INTO bot_detections(session_id, page_path, phase, score, flags, "
-                   "signals, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                   "signals, created_at, updated_at, source, agent, automation, "
+                   "automation_reason, flags_score, form_score, ai_scraper_name, "
+                   "ai_scraper_operator, ai_scraper_category, ai_scraper_score, "
+                   "ai_scraper_confidence, is_llm_referral, llm_platform, llm_category, "
+                   "llm_referral_signal, referrer_origin, landing_path, threat_level) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'bot_scanner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                    "ON CONFLICT(session_id, page_path) DO UPDATE SET phase = excluded.phase, "
                    "score = excluded.score, flags = excluded.flags, signals = excluded.signals, "
+                   "agent = excluded.agent, automation = excluded.automation, "
+                   "automation_reason = excluded.automation_reason, "
+                   "flags_score = excluded.flags_score, form_score = excluded.form_score, "
+                   "ai_scraper_name = excluded.ai_scraper_name, "
+                   "ai_scraper_operator = excluded.ai_scraper_operator, "
+                   "ai_scraper_category = excluded.ai_scraper_category, "
+                   "ai_scraper_score = excluded.ai_scraper_score, "
+                   "ai_scraper_confidence = excluded.ai_scraper_confidence, "
+                   "is_llm_referral = excluded.is_llm_referral, "
+                   "llm_platform = excluded.llm_platform, "
+                   "llm_category = excluded.llm_category, "
+                   "llm_referral_signal = excluded.llm_referral_signal, "
+                   "referrer_origin = excluded.referrer_origin, "
+                   "landing_path = excluded.landing_path, "
+                   "threat_level = excluded.threat_level, "
                    "updated_at = excluded.updated_at",
                    body["sessionId"].get<std::string>(), pageValue.get<std::string>(),
                    body["phase"].get<std::string>(), score, Json(flags).dump(),
-                   signalsValue.dump(), now, now);
-        Success(response, {{"received", true}, {"score", score}});
+                   signalsValue.dump(), now, now, agent, automation.value,
+                   automation.reason, flagsScore, formScore, scraper.name,
+                   scraper.operatorName, scraper.category, scraper.score,
+                   scraper.confidence, referral.matched() ? 1 : 0, referral.platform,
+                   referral.category, referral.signal, referrerOrigin, landingPath,
+                   threatLevel);
+        Success(response, {{"received", true}, {"score", score},
+                           {"flags_score", flagsScore},
+                           {"form_analysis_score", formScore},
+                           {"threat_level", threatLevel},
+                           {"automation", automation.value},
+                           {"agent", agent},
+                           {"ai_scraper_score", scraper.score},
+                           {"ai_scraper_name", scraper.name},
+                           {"ai_platform", referral.platform}});
         return;
     }
 
@@ -2498,7 +2606,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         std::vector<std::string> flags;
         for (const Json& flag : body["flags"])
         {
-            if (!flag.is_string() || BotFlagWeight(flag.get<std::string>()) == 0)
+            if (!flag.is_string() || !IsKnownBotFlag(flag.get<std::string>()))
             {
                 Error(response, 400, "Invalid clearance request");
                 return;
@@ -2610,23 +2718,19 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
         Json detections = Json::array();
         for (const Json& row : db.Rows(
-                 "SELECT id, session_id, page_path, phase, score, flags, signals, "
-                 "created_at, updated_at FROM bot_detections "
+                 "SELECT id, session_id, page_path, phase, score, flags, signals, source, "
+                 "agent, automation, automation_reason, flags_score, form_score, "
+                 "ai_scraper_name, ai_scraper_operator, ai_scraper_category, "
+                 "ai_scraper_score, ai_scraper_confidence, is_llm_referral, llm_platform, "
+                 "llm_category, llm_referral_signal, referrer_origin, landing_path, "
+                 "threat_level, created_at, updated_at FROM bot_detections "
                  "ORDER BY updated_at DESC, id DESC LIMIT ?", limit))
         {
             Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
             Json signals = Json::parse(row.value("signals", std::string("{}")), nullptr, false);
-            detections.push_back({
-                {"id", row["id"]},
-                {"sessionId", row["session_id"]},
-                {"page", row["page_path"]},
-                {"phase", row["phase"]},
-                {"score", row["score"]},
-                {"flags", flags.is_array() ? flags : Json::array()},
-                {"signals", signals.is_object() ? signals : Json::object()},
-                {"createdAt", row["created_at"]},
-                {"updatedAt", row["updated_at"]},
-            });
+            detections.push_back(AiDetections::ClientDetectionJson(
+                row, flags.is_array() ? flags : Json::array(),
+                signals.is_object() ? signals : Json::object()));
         }
         Success(response, {{"detections", detections}});
         return;
@@ -2644,16 +2748,32 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Json heartbeats = Json::array();
         for (const Json& row : db.Rows(
                  "SELECT id, session_id, page_path, referrer_origin, landing_path, "
-                 "ai_platform, created_at FROM bot_heartbeats ORDER BY id DESC LIMIT ?", limit))
+                 "ai_platform, ai_category, referral_signal, landing_page, likely_platform, "
+                 "created_at FROM bot_heartbeats ORDER BY id DESC LIMIT ?", limit))
+        {
+            const std::string platform = row.value("ai_platform", std::string());
+            std::string category = row.value("ai_category", std::string());
+            if (category.empty())
+                category = AiDetections::CategoryForPlatform(platform);
+            std::string landingPage = row.value("landing_page", std::string());
+            if (landingPage.empty())
+                landingPage = AiDetections::LandingPageFromPath(
+                    row.value("landing_path", std::string()),
+                    row.value("page_path", std::string()));
             heartbeats.push_back({
                 {"id", row["id"]},
                 {"sessionId", row["session_id"]},
                 {"page", row["page_path"]},
                 {"referrerOrigin", row["referrer_origin"]},
                 {"landingPath", row["landing_path"]},
-                {"aiPlatform", row["ai_platform"]},
+                {"landingPage", landingPage},
+                {"aiPlatform", platform},
+                {"aiCategory", category},
+                {"referralSignal", row["referral_signal"]},
+                {"likelyPlatform", row["likely_platform"]},
                 {"createdAt", row["created_at"]},
             });
+        }
         Success(response, {{"heartbeats", heartbeats}});
         return;
     }
@@ -2693,6 +2813,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                  "WHERE ai_platform != '' GROUP BY ai_platform "
                  "ORDER BY sessions DESC, ai_platform"))
             aiPlatforms.push_back({{"platform", row["platform"]},
+                                   {"category", AiDetections::CategoryForPlatform(
+                                       row.value("platform", std::string()))},
                                    {"sessions", row["sessions"]}});
         Success(response, {{"lastHeartbeatAt", lastSeen},
                            {"heartbeats24h", heartbeats24h},
@@ -2701,6 +2823,57 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                            {"detections7d", detections7d},
                            {"detectionsTotal", detectionsTotal},
                            {"aiPlatforms", aiPlatforms}});
+        return;
+    }
+
+    if (path.rfind("/api/v1/admin/ai/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        if (method != "GET")
+        {
+            Error(response, 405, "Method not allowed");
+            return;
+        }
+        const std::string period = request.has_param("period")
+            ? request.get_param_value("period") : std::string();
+        AiDetections::ApiResult result{404, {{"error", "Not found"}}};
+        if (path == "/api/v1/admin/ai/summary")
+            result = AiDetections::Summary(db, period);
+        else if (path == "/api/v1/admin/ai/scrapers")
+            result = AiDetections::Scrapers(db, period);
+        else if (path == "/api/v1/admin/ai/referrals")
+            result = AiDetections::Referrals(db, period);
+        else if (path == "/api/v1/admin/ai/traffic")
+            result = AiDetections::Traffic(db, period);
+        else if (path == "/api/v1/admin/ai/detections")
+        {
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 50;
+            const std::string source = request.has_param("source")
+                ? request.get_param_value("source") : std::string();
+            const std::string automation = request.has_param("automation")
+                ? request.get_param_value("automation") : std::string();
+            const std::string aiScraperName = request.has_param("ai_scraper_name")
+                ? request.get_param_value("ai_scraper_name") : std::string();
+            const std::string agentImpersonation = request.has_param("agent_impersonation")
+                ? request.get_param_value("agent_impersonation") : std::string();
+            const std::string agent = request.has_param("agent")
+                ? request.get_param_value("agent") : std::string();
+            result = AiDetections::Detections(db, source, automation, aiScraperName,
+                                              agentImpersonation, agent, limit);
+        }
+        if (result.status != 200)
+        {
+            Error(response, result.status,
+                  result.body.value("error", std::string("Request failed")));
+            return;
+        }
+        Success(response, result.body);
         return;
     }
 
@@ -2748,7 +2921,10 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         for (const Json& row : db.Rows(
                  "SELECT id, ip_hash, method, page_path, user_agent, agent, flags, score, "
                  "verdict, proof_method, delegated, rdns_host, action, mode, handshake_class, "
-                 "created_at, updated_at FROM edge_requests ORDER BY id DESC LIMIT ?", limit))
+                 "created_at, updated_at, ai_scraper_name, ai_scraper_operator, "
+                 "ai_scraper_category, ai_scraper_score, ai_scraper_confidence, "
+                 "referrer_origin, landing_path, llm_platform, llm_category, "
+                 "llm_referral_signal FROM edge_requests ORDER BY id DESC LIMIT ?", limit))
         {
             Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
             requests.push_back({
@@ -2767,6 +2943,16 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                 {"action", row["action"]},
                 {"mode", row["mode"]},
                 {"handshakeClass", row["handshake_class"]},
+                {"aiScraperName", row["ai_scraper_name"]},
+                {"aiScraperOperator", row["ai_scraper_operator"]},
+                {"aiScraperCategory", row["ai_scraper_category"]},
+                {"aiScraperScore", row["ai_scraper_score"]},
+                {"aiScraperConfidence", row["ai_scraper_confidence"]},
+                {"referrerOrigin", row["referrer_origin"]},
+                {"landingPath", row["landing_path"]},
+                {"llmPlatform", row["llm_platform"]},
+                {"llmCategory", row["llm_category"]},
+                {"llmReferralSignal", row["llm_referral_signal"]},
                 {"createdAt", row["created_at"]},
                 {"updatedAt", row["updated_at"]},
             });
@@ -2818,6 +3004,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             "WHERE action = 'would_block' AND created_at >= ?", dayAgo);
         const long long activeClearances = countSince(
             "SELECT COUNT(*) AS count FROM edge_clearances WHERE expires_at > ?", Now());
+        const long long aiScrapers24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE ai_scraper_name != '' AND created_at >= ?", dayAgo);
+        const long long aiCrawls24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ? "
+            "AND ai_scraper_category IN ('training_crawler', 'ai_search_crawler', "
+            "'commercial_scraper')", dayAgo);
         Json agents = Json::array();
         for (const Json& row : db.Rows(
                  "SELECT agent, COUNT(*) AS requests FROM edge_requests "
@@ -2837,6 +3030,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                            {"blocked24h", blocked24h},
                            {"wouldBlock24h", wouldBlock24h},
                            {"activeClearances", activeClearances},
+                           {"aiScrapers24h", aiScrapers24h},
+                           {"aiCrawls24h", aiCrawls24h},
                            {"agents", agents}});
         return;
     }

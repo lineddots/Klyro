@@ -389,6 +389,7 @@
     if (path === "/admin/detections") return { key: "detections" };
     if (path === "/admin/edge") return { key: "edge" };
     if (path === "/admin/bot") return { key: "bot" };
+    if (path === "/admin/ai-detections") return { key: "ai" };
     if (path === "/admin/verified-agents") return { key: "verified", tab: "overview" };
     const verified = path.match(/^\/admin\/verified-agents\/(overview|agents|handshakes|detections|keys)$/);
     if (verified) return { key: "verified", tab: verified[1] };
@@ -405,6 +406,7 @@
     verified: "Verified agents",
     edge: "Edge sensor",
     bot: "Bot detection",
+    ai: "AI detections",
     domains: "Custom domains",
     "api-keys": "API keys",
     properties: "Properties",
@@ -418,6 +420,7 @@
     verified: renderVerified,
     edge: renderEdge,
     bot: renderBot,
+    ai: renderAiDetections,
     domains: renderDomains,
     "api-keys": renderApiKeys,
     properties: renderProperties,
@@ -1725,7 +1728,7 @@
     const platforms = Array.isArray(summary.aiPlatforms) ? summary.aiPlatforms : [];
     const detectionById = new Map(detections.map((item) => [Number(item.id), item]));
     view.innerHTML = pageHead("Bot detection", "Browser-side automation and AI-agent signals. The sensor script runs at /bot-detection.js on the main site.",
-      `<button type="button" class="btn btn-ghost" id="refresh-bot">Refresh</button>`) + `
+      `<a class="btn btn-ghost" href="/admin/ai-detections" data-link>AI detections</a><button type="button" class="btn btn-ghost" id="refresh-bot">Refresh</button>`) + `
       <div class="tiles">
         ${tile("Detections 24h", fmtNumber(summary.detections24h), fmtNumber(summary.detections7d) + " in 7 days")}
         ${tile("Detections total", fmtNumber(summary.detectionsTotal), "All recorded bot detections")}
@@ -1762,14 +1765,15 @@
         <div class="subhead"><h2 id="bot-heartbeats-title">Recent heartbeats</h2><span class="muted small">${fmtNumber(heartbeats.length)} shown</span></div>
         ${tableHtml([
           { key: "time", label: "Time" }, { key: "session", label: "Session" }, { key: "page", label: "Page" },
-          { key: "referrer", label: "Referrer origin" }, { key: "landing", label: "Landing path" }, { key: "platform", label: "AI platform" },
+          { key: "referrer", label: "Referrer origin" }, { key: "landing", label: "Landing path" }, { key: "platform", label: "AI platform" }, { key: "category", label: "Category" },
         ], heartbeats.map((item) => ({
           time: fmtDate(item.createdAt),
           session: `<code class="wrap-anywhere">${esc(item.sessionId || "—")}</code>`,
           page: `<code class="wrap-anywhere">${esc(item.page || "—")}</code>`,
           referrer: item.referrerOrigin ? `<span class="wrap-anywhere">${esc(item.referrerOrigin)}</span>` : "—",
           landing: item.landingPath ? `<code class="wrap-anywhere">${esc(item.landingPath)}</code>` : "—",
-          platform: item.aiPlatform ? badgeHtml(item.aiPlatform, "badge-info") : "—",
+          platform: item.aiPlatform ? badgeHtml(item.aiPlatform, "badge-info") : (item.likelyPlatform ? `Likely ${esc(item.likelyPlatform)}` : "—"),
+          category: item.aiCategory ? esc(item.aiCategory) : "—",
         })), "Bot heartbeats", "No bot heartbeats recorded yet.")}
       </section>`;
     $("#refresh-bot", view)?.addEventListener("click", () => handleRoute());
@@ -1787,6 +1791,465 @@
         <div class="field" style="margin-top:12px"><span class="field-label">Signals</span><pre class="code">${esc(JSON.stringify(detection.signals || {}, null, 2))}</pre></div>`,
       });
     }));
+  }
+
+  // ---------- AI detections ----------
+
+  const AI_TABS = [
+    ["overview", "Overview"],
+    ["scrapers", "AI scrapers"],
+    ["plugins", "Browser plugins"],
+    ["agents", "AI agents"],
+    ["vision", "Vision AI"],
+    ["referrals", "LLM referrals"],
+    ["traffic", "Traffic compare"],
+    ["detections", "Detections"],
+  ];
+
+  const AI_PERIODS = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"], ["90d", "90 days"]];
+
+  function aiPageUrl(tab, period, extra) {
+    const params = new URLSearchParams();
+    params.set("tab", tab);
+    params.set("period", period);
+    if (extra) {
+      for (const key of Object.keys(extra)) {
+        if (extra[key]) params.set(key, extra[key]);
+      }
+    }
+    return "/admin/ai-detections?" + params.toString();
+  }
+
+  function aiTabsHtml(tab, period) {
+    return `<nav class="tabs" aria-label="AI detection sections">${AI_TABS.map(([key, label]) =>
+      `<a href="${esc(aiPageUrl(key, period))}" data-link ${key === tab ? 'aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
+  }
+
+  function aiPeriodHtml(tab, period) {
+    return `<div class="page-actions" role="group" aria-label="Report period" style="margin-bottom:14px">${AI_PERIODS.map(([key, label]) =>
+      `<a class="btn btn-sm ${key === period ? "btn-primary" : "btn-ghost"}" href="${esc(aiPageUrl(tab, key))}" data-link>${esc(label)}</a>`).join("")}</div>`;
+  }
+
+  function aiOverviewHtml(summary, period) {
+    const totals = summary.totals || {};
+    const categories = Array.isArray(summary.categories) ? summary.categories : [];
+    return aiPeriodHtml("overview", period) + `
+      <div class="tiles">
+        ${tile("AI scraper requests", fmtNumber(totals.aiScrapers), "Server-side User-Agent hits")}
+        ${tile("AI crawls", fmtNumber(totals.aiCrawls), "Training, AI search, commercial")}
+        ${tile("LLM referrals", fmtNumber(totals.aiReferrals), "Counted referral visits")}
+        ${tile("Likely referrals", fmtNumber(totals.likelyReferrals), "Estimates not added to totals")}
+        ${tile("Crawl-to-referral", esc(totals.crawlToReferralLabel || "—"), "AI crawls per referral")}
+      </div>
+      ${bannerHtml("An LLM referral is not a detection and does not change the detection score. Likely referrals appear as <strong>+N likely</strong> beside a platform and are never added to totals or ratios.", "info")}
+      <div class="grid-2">${categories.map((cat) => `<section class="card" aria-labelledby="ai-cat-${esc(cat.key)}">
+        <div class="subhead"><h2 id="ai-cat-${esc(cat.key)}">${esc(cat.label)}</h2><span class="badge ${cat.needsServerSensor ? "badge-info" : "badge-ok"}">${cat.needsServerSensor ? "Server sensor" : "Browser"}</span></div>
+        <p class="tile-value">${fmtNumber(cat.count)}</p>
+        <p class="card-sub" style="margin-top:8px">${esc(cat.method)}</p>
+        <p class="card-sub" style="margin-bottom:0">Examples: ${esc(cat.examples || "")}</p>
+      </section>`).join("")}</div>
+      <div class="grid-2">
+        <section class="card"><div class="subhead"><h2>Browser plugins and API signals</h2><a class="btn btn-sm btn-ghost" href="${esc(aiPageUrl("plugins", period))}" data-link>Open plugins</a></div>
+          <p class="card-sub" style="margin-bottom:0">${fmtNumber(summary.browserPlugins && summary.browserPlugins.count || 0)} detections with plugin flags · ${fmtNumber(summary.vision && summary.vision.count || 0)} vision detections · ${fmtNumber(summary.agents && summary.agents.count || 0)} named-agent detections.</p></section>
+        <section class="card"><div class="subhead"><h2>LLM referrals and traffic</h2><a class="btn btn-sm btn-ghost" href="${esc(aiPageUrl("referrals", period))}" data-link>Open referrals</a></div>
+          <p class="card-sub" style="margin-bottom:0">Compare AI crawls and referral visits on the <a href="${esc(aiPageUrl("traffic", period))}" data-link>Traffic compare</a> tab.</p></section>
+      </div>`;
+  }
+
+  function aiScrapersHtml(data, period) {
+    const registry = Array.isArray(data.registry) ? data.registry : [];
+    const pages = Array.isArray(data.crawledPages) ? data.crawledPages : [];
+    const observedNames = registry.filter((item) => Number(item.observedRequests || 0) > 0).length;
+    return aiPeriodHtml("scrapers", period) + `
+      <div class="tiles">
+        ${tile("Observed scraper requests", fmtNumber(data.totalRequests), "Requests with a matched AI scraper User-Agent")}
+        ${tile("Observed scrapers", fmtNumber(observedNames), registry.length + " in the registry")}
+        ${tile("Forged agent claims", fmtNumber(data.totalForged), "Requests with agent impersonation", Number(data.totalForged || 0) > 0 ? "tile-danger" : "")}
+      </div>
+      ${bannerHtml("The AI scraper score is stored in <code>score_components.ai_scraper_score</code>. It starts from the registry base score, adds +5 when the request has no Referer, and is capped at 100. Confidence ranges from 0.95 for training crawlers down to 0.80 for fetchers.", "info")}
+      <section class="card" aria-labelledby="ai-scraper-registry">
+        <div class="subhead"><h2 id="ai-scraper-registry">AI scraper registry</h2><span class="muted small">${fmtNumber(registry.length)} entries</span></div>
+        ${tableHtml([
+          { key: "name", label: "Crawler" }, { key: "operator", label: "Operator" }, { key: "category", label: "Category" },
+          { key: "score", label: "Base score", num: true }, { key: "confidence", label: "Confidence", num: true },
+          { key: "pattern", label: "User-Agent pattern" }, { key: "observed", label: "Observed", num: true },
+          { key: "proven", label: "Proven / unproven / forged" }, { key: "purpose", label: "Purpose" },
+        ], registry.map((item) => ({
+          name: `<span class="cell-main">${esc(item.name)}</span>`,
+          operator: esc(item.operator || "—"),
+          category: esc(item.category || "—"),
+          score: fmtNumber(item.baseScore),
+          confidence: Number(item.confidence || 0).toFixed(2),
+          pattern: `<code>${esc(item.userAgentPattern || "—")}</code>`,
+          observed: fmtNumber(item.observedRequests),
+          proven: `${fmtNumber(item.proven)} / ${fmtNumber(item.unproven)} / ${fmtNumber(item.forged)}`,
+          purpose: esc(item.purpose || "—"),
+        })), "AI scraper registry", "No scraper registry data.")}
+      </section>
+      <section class="card" aria-labelledby="ai-crawled-pages">
+        <div class="subhead"><h2 id="ai-crawled-pages">Crawled pages</h2><span class="muted small">${fmtNumber(pages.length)} paths</span></div>
+        ${tableHtml([
+          { key: "path", label: "Path" }, { key: "crawls", label: "Crawls", num: true }, { key: "crawlers", label: "Crawlers" },
+        ], pages.map((item) => ({
+          path: `<code class="wrap-anywhere">${esc(item.path || "/")}</code>`,
+          crawls: fmtNumber(item.crawls),
+          crawlers: chipsHtml(item.crawlers || [], 8),
+        })), "Crawled pages", "No AI scraper requests in this period.")}
+      </section>`;
+  }
+
+  function aiPluginsHtml(summary, period) {
+    const plugins = summary.browserPlugins || {};
+    const pluginRows = Array.isArray(plugins.plugins) ? plugins.plugins : [];
+    const legacyRows = Array.isArray(plugins.legacy) ? plugins.legacy : [];
+    const observationRows = Array.isArray(plugins.observations) ? plugins.observations : [];
+    return aiPeriodHtml("plugins", period) + `
+      <div class="tiles">
+        ${tile("Plugin detections", fmtNumber(plugins.count), "Detections with any plugin or API observation flag")}
+        ${tile("Modified MutationObserver", fmtNumber(plugins.modifiedObserverDetections), "Observer source is not native")}
+        ${tile("AI context menu", fmtNumber(plugins.contextMenuDetections), "Injected AI context menu markers")}
+      </div>
+      ${bannerHtml("Browser plugin flags are collected in phase 1 by DOM scanning, global variable checks, shadow DOM inspection, and extension element checks. <code>wrapped_fetch</code> and <code>wrapped_xhr</code> carry 0 points, are recorded as flags in metadata.triggers, and appear as diagnostic observations in <code>signals.aiBrowserPlugins.observations</code>.", "info")}
+      <div class="grid-2">
+        <section class="card"><h2>Detection methods</h2><div class="chips" style="margin-top:10px">${["DOM scanning", "Global variable checks", "Shadow DOM inspection", "Custom element / extension tags", "MutationObserver source check", "fetch / XHR source check"].map((item) => `<span class="chip">${esc(item)}</span>`).join("")}</div>
+          <p class="card-sub" style="margin-top:12px">Example globals: <code>window.claude</code>, <code>window.chatgpt</code>, <code>window.copilot</code>, <code>window.gemini</code>, <code>window.perplexity</code>, <code>window.monica</code>, <code>window.sider</code>, <code>window.merlin</code>, <code>window.maxai</code>.</p>
+          <p class="card-sub" style="margin-bottom:0">Example markers: <code>[data-claude-extension]</code>, <code>[class*="chatgpt-extension"]</code>, <code>[data-ai-context-menu]</code>, extension custom elements.</p></section>
+        <section class="card"><h2>Diagnostic observations</h2>
+          ${tableHtml([{ key: "flag", label: "Observation" }, { key: "detections", label: "Detections", num: true }],
+            observationRows.map((item) => ({ flag: `<code>${esc(item.flag || "")}</code> · ${esc(item.label || "")}`, detections: fmtNumber(item.detections) })), "Diagnostic observations", "No diagnostic observations.")}
+          <p class="card-sub" style="margin-bottom:0">Wrapped fetch and wrapped XHR are observations only. They do not add points to the score.</p></section>
+      </div>
+      <section class="card" aria-labelledby="ai-plugin-table">
+        <div class="subhead"><h2 id="ai-plugin-table">AI browser plugin flags</h2></div>
+        ${tableHtml([
+          { key: "flag", label: "Flag" }, { key: "label", label: "Plugin" }, { key: "group", label: "Group" },
+          { key: "points", label: "Points", num: true }, { key: "detections", label: "Detections", num: true },
+        ], pluginRows.map((item) => ({
+          flag: `<code>${esc(item.flag)}</code>`, label: esc(item.label), group: esc(item.group),
+          points: "+" + fmtNumber(item.points), detections: fmtNumber(item.detections),
+        })), "Browser plugin flags", "No browser plugin definitions.")}
+      </section>
+      <section class="card">
+        <div class="subhead"><h2>Legacy plugin aliases</h2></div>
+        ${tableHtml([{ key: "flag", label: "Flag" }, { key: "label", label: "Label" }, { key: "points", label: "Points", num: true }, { key: "detections", label: "Detections", num: true }],
+          legacyRows.map((item) => ({ flag: `<code>${esc(item.flag)}</code>`, label: esc(item.label), points: "+" + fmtNumber(item.points), detections: fmtNumber(item.detections) })), "Legacy plugin aliases", "No legacy flags recorded.")}
+      </section>`;
+  }
+
+  function aiAgentsHtml(summary, period) {
+    const agents = summary.agents || {};
+    const counts = Array.isArray(agents.counts) ? agents.counts : [];
+    const supported = Array.isArray(agents.supported) ? agents.supported : [];
+    const noPoint = Array.isArray(agents.noPointTools) ? agents.noPointTools : [];
+    const recent = Array.isArray(agents.recent) ? agents.recent : [];
+    return aiPeriodHtml("agents", period) + `
+      <div class="tiles">
+        ${tile("Named-agent detections", fmtNumber(agents.count), "Detections with an automation agent name")}
+        ${tile("Agents seen", fmtNumber(counts.length), supported.length + " supported marks")}
+        ${tile("No-point AI tools", fmtNumber(noPoint.length), "Tools without agent-name marks")}
+      </div>
+      ${bannerHtml("Named agent tools leave page marks. The script checks page marks and globals, records the tool name in <code>metadata.automation.agent</code> (top-level <code>automation.agent</code>), and adds the automation framework flag.", "info")}
+      <div class="grid-2">
+        <section class="card"><h2>Supported agent marks</h2>
+          ${tableHtml([{ key: "name", label: "Agent" }, { key: "note", label: "Detection layer" }],
+            supported.map((item) => ({ name: `<span class="cell-main">${esc(item.name)}</span>`, note: esc(item.note || "") })), "Supported agent marks", "No agent marks listed.")}
+          <p class="card-sub" style="margin-bottom:0">No-point AI tools: ${noPoint.map((item) => esc(item.name) + " (" + esc(item.note || "no agent-name marks") + ")").join("; ") || "none"}. Perplexity Comet's browser itself is not automation; only its agent mode marks are detected.</p>
+        </section>
+        <section class="card"><h2>Detections by agent</h2>
+          ${tableHtml([{ key: "agent", label: "Agent" }, { key: "detections", label: "Detections", num: true }],
+            counts.map((item) => ({ agent: esc(item.agent), detections: fmtNumber(item.detections) })), "Detections by agent", "No named agents detected in this period.")}
+        </section>
+      </div>
+      <section class="card">
+        <div class="subhead"><h2>Recent named-agent detections</h2><span class="muted small">${fmtNumber(recent.length)} shown</span></div>
+        ${tableHtml([
+          { key: "time", label: "Updated" }, { key: "session", label: "Session" }, { key: "page", label: "Page" },
+          { key: "agent", label: "Agent" }, { key: "score", label: "Score", num: true }, { key: "flags", label: "Flags" },
+        ], recent.map((item) => ({
+          time: fmtDate(item.updatedAt),
+          session: `<code class="wrap-anywhere">${esc(item.sessionId || "—")}</code>`,
+          page: `<code class="wrap-anywhere">${esc(item.page || "—")}</code>`,
+          agent: badgeHtml(item.agent || "—", "badge-info"),
+          score: fmtNumber(item.score),
+          flags: chipsHtml(item.flags || [], 4),
+        })), "Recent named-agent detections", "No named-agent detections in this period.")}
+      </section>`;
+  }
+
+  function aiVisionHtml(summary, period) {
+    const vision = summary.vision || {};
+    const recent = Array.isArray(vision.recent) ? vision.recent : [];
+    const reasonCounts = vision.reasonCounts && typeof vision.reasonCounts === "object" ? Object.entries(vision.reasonCounts) : [];
+    return aiPeriodHtml("vision", period) + `
+      <div class="tiles">
+        ${tile("Vision detections", fmtNumber(vision.count), "Ghost click, instant click, or no pre-movement evidence")}
+        ${tile("Ghost clicks", fmtNumber(vision.ghostClicks), "No mouse within 100px in the 2s before a click (+45)")}
+        ${tile("Instant clicks", fmtNumber(vision.instantClicks), "Click follows a mouse move with almost no delay (+30)")}
+        ${tile("No pre-movement", fmtNumber(vision.noPreMovement), "No prior mouse movement within 100px (+25)")}
+        ${tile("Form analysis", fmtNumber(vision.formAnalysisDetections), "Detections with suspicious form fields")}
+      </div>
+      ${bannerHtml("Ghost clicks are clicks with no mouse movement within 100px in the 2 seconds before the click. After 2 ghost clicks the script reports immediately. FormAnalyzer adds +40 per field for <code>content_without_keyboard</code>, +25 for <code>high_dom_manipulation_ratio</code>, +15 for <code>abnormal_keydown_keyup_ratio</code>, and +20 when total DOM manipulations reach 3.", "info")}
+      <div class="grid-2">
+        <section class="card"><h2>Form analysis reasons</h2>
+          ${tableHtml([{ key: "reason", label: "Reason" }, { key: "count", label: "Fields / signals", num: true }],
+            reasonCounts.map(([reason, count]) => ({ reason: `<code>${esc(reason)}</code>`, count: fmtNumber(count) })), "Form analysis reasons", "No suspicious form fields in this period.")}
+        </section>
+        <section class="card"><h2>Score impact</h2>
+          <div class="chips">${["ghost_clicks +45", "instant_clicks +30", "clicks_no_pre_movement +25", "content_without_keyboard +40", "high_dom_manipulation_ratio +25", "abnormal_keydown_keyup_ratio +15", "3+ DOM manipulations +20"].map((item) => `<span class="chip">${esc(item)}</span>`).join("")}</div>
+          <p class="card-sub" style="margin-top:12px;margin-bottom:0">Click analysis is stored in <code>signals.behavior.clickAnalysis</code> and form analysis in <code>signals.behavior.formAnalysis</code> (also copied to <code>metadata.behavior</code>).</p>
+        </section>
+      </div>
+      <section class="card">
+        <div class="subhead"><h2>Recent vision and form detections</h2><span class="muted small">${fmtNumber(recent.length)} shown</span></div>
+        ${tableHtml([
+          { key: "time", label: "Updated" }, { key: "session", label: "Session" }, { key: "page", label: "Page" },
+          { key: "score", label: "Score", num: true }, { key: "form", label: "Form score", num: true },
+          { key: "flags", label: "Flags" }, { key: "formFields", label: "Suspicious form fields" },
+        ], recent.map((item) => {
+          const fields = item.formAnalysis && Array.isArray(item.formAnalysis.suspiciousFields) ? item.formAnalysis.suspiciousFields : [];
+          const formLabels = fields.slice(0, 4).map((field) => `${esc(field.id || "field")}:${esc(field.reason || "")}`);
+          return {
+            time: fmtDate(item.updatedAt),
+            session: `<code class="wrap-anywhere">${esc(item.sessionId || "—")}</code>`,
+            page: `<code class="wrap-anywhere">${esc(item.page || "—")}</code>`,
+            score: fmtNumber(item.score),
+            form: fmtNumber(item.formScore),
+            flags: chipsHtml(item.flags || [], 4),
+            formFields: formLabels.length ? chipsHtml(formLabels, 4) : "—",
+          };
+        }), "Recent vision and form detections", "No vision or form detections in this period.")}
+      </section>`;
+  }
+
+  function aiReferralsHtml(data, period) {
+    const platforms = Array.isArray(data.platforms) ? data.platforms : [];
+    const daily = Array.isArray(data.daily) ? data.daily : [];
+    const landing = Array.isArray(data.topLandingPages) ? data.topLandingPages : [];
+    const supported = Array.isArray(data.supportedPlatforms) ? data.supportedPlatforms : [];
+    return aiPeriodHtml("referrals", period) + `
+      <div class="tiles">
+        ${tile("LLM referral visits", fmtNumber(data.totalReferrals), "Counted from referrer or campaign tag")}
+        ${tile("Likely referrals", fmtNumber(data.likelyTotal), "Estimates shown separately, never added to totals", "tile-warn")}
+        ${tile("Platforms seen", fmtNumber(platforms.length), supported.length + " supported platforms")}
+        ${tile("Top landing page", landing.length ? fmtNumber(landing[0].referrals) : "0", landing.length ? String(landing[0].path || "/") : "No referral landings yet")}
+      </div>
+      ${bannerHtml("The page script sends the referrer origin only when it is another site and the landing path with only <code>utm_source</code>, <code>ref</code>, and <code>utm_medium</code>. A referer from another site wins over campaign tags. Likely referrals appear as <strong>+N likely</strong> beside the platform and are never added to totals or ratios.", "info")}
+      <div class="grid-2">
+        <section class="card"><h2>Platforms</h2>
+          ${tableHtml([
+            { key: "platform", label: "Platform" }, { key: "category", label: "Category" },
+            { key: "referrals", label: "Referrals", num: true }, { key: "likely", label: "Likely (estimate)", num: true },
+          ], platforms.map((item) => ({
+            platform: `<span class="cell-main">${esc(item.platform)}</span><span class="sub">${esc(item.operator || "")}</span>`,
+            category: esc(item.category || "—"),
+            referrals: fmtNumber(item.referrals),
+            likely: item.likely ? `+${fmtNumber(item.likely)} likely` : "—",
+          })), "Referral platforms", "No LLM referrals in this period.")}
+        </section>
+        <section class="card"><h2>Top landing pages</h2>
+          ${tableHtml([
+            { key: "path", label: "Landing page" }, { key: "referrals", label: "Referrals", num: true }, { key: "likely", label: "Likely", num: true },
+          ], landing.map((item) => ({
+            path: `<code class="wrap-anywhere">${esc(item.path || "/")}</code>`,
+            referrals: fmtNumber(item.referrals),
+            likely: item.likely ? `+${fmtNumber(item.likely)} likely` : "—",
+          })), "Top landing pages", "No referral landing pages in this period.")}
+        </section>
+      </div>
+      <section class="card"><h2>Referrals per day</h2>
+        ${tableHtml([{ key: "day", label: "Day" }, { key: "referrals", label: "Referrals", num: true }, { key: "likely", label: "Likely", num: true }],
+          daily.map((item) => ({ day: esc(item.day), referrals: fmtNumber(item.referrals), likely: item.likely ? `+${fmtNumber(item.likely)} likely` : "—" })), "Referrals per day", "No daily referral data in this period.")}
+      </section>
+      <section class="card"><div class="subhead"><h2>Supported LLM platforms</h2></div>
+        ${tableHtml([{ key: "platform", label: "Platform" }, { key: "operator", label: "Operator" }, { key: "category", label: "Category" }, { key: "domains", label: "Tracked domains" }],
+          supported.map((item) => ({ platform: esc(item.platform), operator: esc(item.operator), category: esc(item.category), domains: (item.domains || []).map((domain) => `<code>${esc(domain)}</code>`).join(" ") })), "Supported platforms", "No platforms configured.")}
+      </section>`;
+  }
+
+  function aiTrafficHtml(data, period) {
+    const operators = Array.isArray(data.operators) ? data.operators : [];
+    return aiPeriodHtml("traffic", period) + `
+      <div class="tiles">
+        ${tile("AI crawls", fmtNumber(data.aiCrawls), "Training, AI search, and commercial crawlers")}
+        ${tile("Referral visits", fmtNumber(data.aiReferrals), "Counted LLM referrals")}
+        ${tile("Crawl-to-referral", esc(data.crawlToReferralLabel || "—"), "AI crawls per referral visit")}
+        ${tile("Likely referrals", fmtNumber(data.likelyReferrals), "Shown separately, not in the ratio", "tile-warn")}
+      </div>
+      ${bannerHtml("Pages crawled counts AI crawlers only. Crawls from operators that serve both search and AI are counted separately and are not included. Search, SEO, generic, and fetcher agents are excluded from AI crawls. Likely referrals are never added to the ratio.", "info")}
+      <section class="card"><div class="subhead"><h2>AI crawls compared with LLM referrals by operator</h2></div>
+        ${tableHtml([
+          { key: "operator", label: "Operator" }, { key: "crawls", label: "AI crawls", num: true },
+          { key: "referrals", label: "Referral visits", num: true }, { key: "likely", label: "Likely (estimate)", num: true },
+          { key: "ratio", label: "Crawl-to-referral", num: true },
+        ], operators.map((item) => ({
+          operator: `<span class="cell-main">${esc(item.operator)}</span>`,
+          crawls: fmtNumber(item.crawls),
+          referrals: fmtNumber(item.referrals),
+          likely: item.likely ? `+${fmtNumber(item.likely)} likely` : "—",
+          ratio: esc(item.crawlToReferralLabel || "—"),
+        })), "Operator comparison", "No AI crawls or LLM referrals in this period.")}
+      </section>`;
+  }
+
+  function aiDetectionsHtml(data, period, filters) {
+    const detections = Array.isArray(data.detections) ? data.detections : [];
+    const sourceOptions = [["", "All sources"], ["bot_scanner", "bot_scanner (client)"], ["edge_worker", "edge_worker (server)"]];
+    const automationOptions = [["", "All automation"], ["automated", "automated"], ["likely_automated", "likely_automated"], ["unknown", "unknown"]];
+    const optionHtml = (options, selected) => options.map(([value, label]) => `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
+    const rows = detections.map((item) => {
+      const uid = String(item.uid || ((item.source || "row") + ":" + item.id));
+      const automation = item.automation && typeof item.automation === "object" ? item.automation : {};
+      const automationValue = item.automation_value || automation.value || "unknown";
+      const agent = item.ai_scraper_name || item.agent || item.agent_name || "—";
+      const level = item.threat_level || "MINIMAL";
+      const levelClass = level === "CRITICAL" || level === "HIGH" ? "badge-danger" : (level === "MEDIUM" ? "badge-warn" : "badge-info");
+      return {
+        time: fmtDate(item.updatedAt || item.createdAt),
+        source: badgeHtml(item.source || "—", item.source === "edge_worker" ? "badge-info" : "badge-ok"),
+        agent: `<span class="cell-main">${esc(agent)}</span>${item.ai_scraper_operator || item.ai_scraper_category ? `<span class="sub">${esc([item.ai_scraper_operator, item.ai_scraper_category].filter(Boolean).join(" · "))}</span>` : ""}`,
+        automation: `${esc(automationValue)}${automation.agent ? `<span class="sub">agent ${esc(automation.agent)}</span>` : ""}`,
+        score: `${fmtNumber(item.unified_score ?? item.score ?? 0)} <span class="sub">${badgeHtml(level, levelClass)}</span>`,
+        path: `<code class="wrap-anywhere">${esc(item.path || item.page || "—")}</code>`,
+        flags: (item.flags && item.flags.length) ? chipsHtml(item.flags, 4) : "—",
+        details: `<button type="button" class="btn btn-sm" data-ai-detail="${esc(uid)}">Details</button>`,
+      };
+    });
+    return aiPeriodHtml("detections", period) + `
+      ${bannerHtml("Filter AI detections by source, automation, AI scraper name, named agent, or agent impersonation. The API uses the same filters: <code>source</code>, <code>automation</code>, <code>ai_scraper_name</code>, <code>agent_impersonation</code>, and <code>agent</code>.", "info")}
+      <form id="ai-detection-filters" class="toolbar">
+        <div class="field"><label for="ai-source">Source</label><select id="ai-source" name="source">${optionHtml(sourceOptions, filters.source)}</select></div>
+        <div class="field"><label for="ai-automation">Automation</label><select id="ai-automation" name="automation">${optionHtml(automationOptions, filters.automation)}</select></div>
+        <div class="field"><label for="ai-scraper-name">AI scraper name</label><input id="ai-scraper-name" name="ai_scraper_name" type="text" value="${esc(filters.scraperName)}" placeholder="GPTBot"></div>
+        <div class="field"><label for="ai-agent-name">Agent</label><input id="ai-agent-name" name="agent" type="text" value="${esc(filters.agentName)}" placeholder="browser-use"></div>
+        <label class="check" style="align-self:center"><input type="checkbox" name="agent_impersonation" value="true" ${filters.impersonation ? "checked" : ""}><span>Agent impersonation only</span></label>
+        <div class="toolbar-actions"><button type="submit" class="btn btn-sm btn-primary">Apply filters</button><a class="btn btn-sm btn-ghost" href="${esc(aiPageUrl("detections", period))}" data-link>Clear</a></div>
+      </form>
+      <section class="card" aria-labelledby="ai-detections-title">
+        <div class="subhead"><h2 id="ai-detections-title">AI detections</h2><span class="muted small">${fmtNumber(detections.length)} shown</span></div>
+        ${tableHtml([
+          { key: "time", label: "Time" }, { key: "source", label: "Source" }, { key: "agent", label: "Scraper / agent" },
+          { key: "automation", label: "Automation" }, { key: "score", label: "Score / level" }, { key: "path", label: "Path" },
+          { key: "flags", label: "Flags / triggers" }, { key: "details", label: "" },
+        ], rows, "AI detections", "No AI detections match these filters.")}
+      </section>`;
+  }
+
+  function openAiDetectionDialog(item) {
+    const automation = item.automation && typeof item.automation === "object" ? item.automation : {};
+    const automationValue = item.automation_value || automation.value || "unknown";
+    const automationReason = item.automation_reason || automation.reason || "";
+    const automationAgent = automation.agent || item.agent || "";
+    const level = item.threat_level || "MINIMAL";
+    const levelClass = level === "CRITICAL" || level === "HIGH" ? "badge-danger" : (level === "MEDIUM" ? "badge-warn" : "badge-info");
+    const scraperText = item.ai_scraper_name
+      ? `${esc(item.ai_scraper_name)}${item.ai_scraper_category ? " · " + esc(item.ai_scraper_category) : ""}${item.ai_scraper_score ? " · score " + fmtNumber(item.ai_scraper_score) : ""}${item.ai_scraper_confidence ? " · confidence " + Number(item.ai_scraper_confidence).toFixed(2) : ""}`
+      : "—";
+    openDialog({
+      title: "AI detection details",
+      wide: true,
+      body: `<dl class="dl">
+        <dt>Source</dt><dd><code>${esc(item.source || "—")}</code></dd>
+        <dt>Path</dt><dd><code>${esc(item.path || item.page || item.requested_path || "—")}</code></dd>
+        <dt>Session / ID</dt><dd><code>${esc(item.sessionId || item.uid || String(item.id || ""))}</code></dd>
+        <dt>Score</dt><dd>${fmtNumber(item.unified_score ?? item.score ?? 0)} ${badgeHtml(level, levelClass)}${item.threat_category ? " · " + esc(item.threat_category) : ""}</dd>
+        <dt>Automation</dt><dd>${esc(automationValue)}${automationReason ? " · " + esc(automationReason) : ""}${automationAgent ? " · agent " + esc(automationAgent) : ""}</dd>
+        <dt>AI scraper</dt><dd>${scraperText}</dd>
+        ${item.is_llm_referral ? `<dt>LLM referral</dt><dd>${esc(item.llm_platform || "—")} · ${esc(item.llm_category || "—")} · ${esc(item.llm_referral_signal || "—")}</dd>` : ""}
+        ${item.verdict ? `<dt>Verdict</dt><dd>${esc(item.verdict)}${item.action ? " · " + esc(item.action) : ""}${item.agent_impersonation ? " · impersonation" : ""}</dd>` : ""}
+        <dt>Flags / triggers</dt><dd>${(item.flags && item.flags.length) ? chipsHtml(item.flags, 20) : "—"}</dd>
+      </dl>
+      <div class="field" style="margin-top:12px"><span class="field-label">score_components</span><pre class="code">${esc(JSON.stringify(item.score_components || {}, null, 2))}</pre></div>
+      <div class="field" style="margin-top:12px"><span class="field-label">metadata</span><pre class="code">${esc(JSON.stringify(item.metadata || {}, null, 2))}</pre></div>
+      ${item.signals ? `<div class="field" style="margin-top:12px"><span class="field-label">signals</span><pre class="code">${esc(JSON.stringify(item.signals, null, 2))}</pre></div>` : ""}`,
+    });
+  }
+
+  async function renderAiDetections(view, route, seq) {
+    const search = new URLSearchParams(location.search);
+    let tab = search.get("tab") || "overview";
+    if (!AI_TABS.some(([key]) => key === tab)) tab = "overview";
+    let period = search.get("period") || "30d";
+    if (!AI_PERIODS.some(([key]) => key === period)) period = "30d";
+    const title = "AI detections";
+    const subtitle = "Detect AI scrapers, browser plugins, named agents, vision bots, LLM referrals, AI tools, and suspicious API signals.";
+    view.innerHTML = pageHead(title, subtitle, `<button type="button" class="btn btn-ghost" id="refresh-ai">Refresh</button>`) +
+      aiTabsHtml(tab, period) + `<div id="ai-body"><p class="muted" style="padding:20px 0">Loading AI detections…</p></div>`;
+    $("#refresh-ai", view)?.addEventListener("click", () => handleRoute());
+    const body = $("#ai-body", view);
+    let html = "";
+    let bind = null;
+    if (tab === "overview") {
+      const summary = await api(`/api/v1/admin/ai/summary?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiOverviewHtml(summary, period);
+    } else if (tab === "scrapers") {
+      const data = await api(`/api/v1/admin/ai/scrapers?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiScrapersHtml(data, period);
+    } else if (tab === "plugins") {
+      const summary = await api(`/api/v1/admin/ai/summary?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiPluginsHtml(summary, period);
+    } else if (tab === "agents") {
+      const summary = await api(`/api/v1/admin/ai/summary?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiAgentsHtml(summary, period);
+    } else if (tab === "vision") {
+      const summary = await api(`/api/v1/admin/ai/summary?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiVisionHtml(summary, period);
+    } else if (tab === "referrals") {
+      const data = await api(`/api/v1/admin/ai/referrals?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiReferralsHtml(data, period);
+    } else if (tab === "traffic") {
+      const data = await api(`/api/v1/admin/ai/traffic?period=${encodeURIComponent(period)}`);
+      if (!isCurrent(seq)) return;
+      html = aiTrafficHtml(data, period);
+    } else if (tab === "detections") {
+      const filters = {
+        source: search.get("source") || "",
+        automation: search.get("automation") || "",
+        scraperName: search.get("ai_scraper_name") || "",
+        agentName: search.get("agent") || "",
+        impersonation: search.get("agent_impersonation") === "true",
+      };
+      const query = new URLSearchParams();
+      query.set("limit", "100");
+      if (filters.source) query.set("source", filters.source);
+      if (filters.automation) query.set("automation", filters.automation);
+      if (filters.scraperName) query.set("ai_scraper_name", filters.scraperName);
+      if (filters.agentName) query.set("agent", filters.agentName);
+      if (filters.impersonation) query.set("agent_impersonation", "true");
+      const data = await api("/api/v1/admin/ai/detections?" + query.toString());
+      if (!isCurrent(seq)) return;
+      html = aiDetectionsHtml(data, period, filters);
+      bind = (container) => {
+        const detections = Array.isArray(data.detections) ? data.detections : [];
+        const byUid = new Map(detections.map((item) => [String(item.uid || ((item.source || "row") + ":" + item.id)), item]));
+        $$("[data-ai-detail]", container).forEach((button) => button.addEventListener("click", () => {
+          const item = byUid.get(button.dataset.aiDetail);
+          if (item) openAiDetectionDialog(item);
+        }));
+        const form = $("#ai-detection-filters", container);
+        if (form) {
+          form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            const fd = new FormData(form);
+            navigate(aiPageUrl("detections", period, {
+              source: String(fd.get("source") || ""),
+              automation: String(fd.get("automation") || ""),
+              ai_scraper_name: String(fd.get("ai_scraper_name") || "").trim(),
+              agent: String(fd.get("agent") || "").trim(),
+              agent_impersonation: fd.get("agent_impersonation") ? "true" : "",
+            }));
+          });
+        }
+      };
+    }
+    if (!isCurrent(seq)) return;
+    body.innerHTML = html;
+    if (bind) bind(body);
   }
 
   // ---------- Custom domains ----------

@@ -26,10 +26,11 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Coin economy: play rewards, a seeded Marketplace catalog with coin prices, and per-game passes that unlock speed and jump perks
 - Crash log upload: reports from a crash or error are sent on the next start, and admins can list them
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
+- Klyro-owned AI detections: a server-side AI scraper registry with category scores and confidence, named AI browser plugin flags, AI agent name marks, Vision AI click and form analysis, LLM referral attribution with likely referral estimates, AI traffic comparison, and `/admin/ai-detections` reports
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
 - Klyro-owned decoys: hidden honeypot links and API endpoint decoys on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), per-method access rules, request-body capture with attack signatures and MITRE ATT&CK hints, click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
-- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, and bot detection views
+- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, and AI detections reports
 - Scoped Klyro API keys with `detections:read`, `detections:write`, `domains:read`, `domains:write`, `decoy-delivery:write`, and `automation:read`: optional or required property binding, one-time key reveal, expiry, revocation, last-used tracking, key validation, and key-authenticated detection reads, sensor submission, custom domain management, and an Automation Read API
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
@@ -229,6 +230,7 @@ release branch with pull requests and the validation check.
 | Game passes | `GET/POST /api/v1/games/:id/passes`, `POST /api/v1/game-passes/:id/purchase` |
 | Crash reports | `POST /api/v1/crash-reports`, `GET /api/v1/admin/crash-reports` |
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
+| AI detections | `GET /api/v1/admin/ai/summary`, `GET /api/v1/admin/ai/scrapers`, `GET /api/v1/admin/ai/referrals`, `GET /api/v1/admin/ai/traffic`, `GET /api/v1/admin/ai/detections` |
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
 | Admin console | `GET /admin`, `GET /admin/*` (static admin console; signs in through the session API) |
@@ -428,15 +430,31 @@ when explicitly opted in and the API URL uses HTTPS.
 The website loads `/bot-detection.js`, Klyro's own first-party bot detection
 script, on `/` and `/compare`. The script runs immediate checks at page load
 and behavioral checks after 5 seconds or when the page is left. It scores
-evidence from 0 to 100 and sends only records at or above the initial (20) or
+evidence from 0 to 100 and sends records at or above the initial (20) or
 behavioral (10) threshold to `POST /api/v1/bot/detect`; both phases update one
-record per session and page. A once-per-session heartbeat goes to
-`POST /api/v1/bot/heartbeat`, which classifies AI platform referrals from the
-referrer origin and the `utm_source`, `ref`, and `utm_medium` tags. The script
-sends a browser fingerprint, mouse, click, and scroll pattern summaries, a
-keystroke count with no keys or text, and hidden honeypot field values. Bot
-data stays in the Klyro database, and admins read it through the
-`/api/v1/admin/bot/*` endpoints. Add this collection to your privacy notice.
+record per session and page. Detections with wrapped fetch/XHR or modified
+observer observations are also sent below the threshold. The immediate checks
+cover named AI browser plugin flags (Claude, ChatGPT, Copilot, Gemini,
+Perplexity, Monica, Jasper, Writesonic, Merlin, Sider, MaxAI, generic AI
+plugins, and AI context menus), zero-point diagnostic observations for wrapped
+fetch and wrapped XHR, named AI agent page marks, and modified
+`MutationObserver` checks. Behavioral checks add Vision AI click analysis
+(ghost clicks, instant clicks, and clicks without prior mouse movement) and
+FormAnalyzer points for suspicious fields and DOM manipulation.
+
+A once-per-session heartbeat goes to `POST /api/v1/bot/heartbeat`. It sends the
+external referrer origin and the landing path with only the `utm_source`, `ref`,
+and `utm_medium` tags. A referer from another site wins over campaign tags. The
+server classifies LLM referral platforms without treating the visit as a
+detection or changing a score, and stores referral metadata on client and
+server detections. A likely referral estimate is kept separate from counted
+referrals and ratios. The script sends a browser fingerprint, mouse, click, and
+scroll pattern summaries, a keystroke count with no keys or text, form field
+content lengths, and hidden honeypot field values. Bot data stays in the Klyro
+database, and admins read it through the `/api/v1/admin/bot/*` and
+`/api/v1/admin/ai/*` endpoints and the `/admin/ai-detections` page. See
+[AI detections](docs/ai-detections.md) for all flags, scores, and filters. Add
+this collection to your privacy notice.
 
 The edge sensor runs inside the backend before normal routing on every website
 request, except `/api/*`, `/health`, and the excluded static prefixes. It flags
@@ -445,7 +463,9 @@ scripted HTTP clients, empty user agents, headless user agents, Chrome-family
 requests without `Sec-CH-UA`, and browser user agents with a missing or wildcard
 `Accept` header. Unknown tokens are dropped and weak flags count only with a
 strong flag. Only flagged requests are recorded, plus every decision on a
-protected path. Claimed crawlers wait in a background worker for verification
+protected path. Requests that match the AI scraper registry or carry an LLM
+referral are also recorded with AI scraper name, operator, category, score,
+confidence, referrer, landing path, and referral fields. Claimed crawlers wait in a background worker for verification
 (see verified agents below); the result is `verified_crawler`,
 `agent_impersonation`, or `unverified_crawler`. The raw IP address stays only in the pending verification
 queue and is deleted after the check; request rows store a keyed IP hash, the
@@ -813,6 +833,7 @@ accessibility notes.
 - [Documentation index](docs/README.md)
 - [Admin web console](docs/admin-dashboard.md)
 - [Endpoint decoys](docs/endpoint-decoys.md)
+- [AI detections](docs/ai-detections.md)
 - [API keys](docs/api-keys.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)

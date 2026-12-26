@@ -7,6 +7,9 @@ Klyro backend and admin console; they do not describe WebDecoy code or services.
   accessibility notes for `/admin`.
 - [Endpoint decoys](endpoint-decoys.md): endpoint fields, method rules, body
   capture, attack signatures, scoring, MITRE hints, and detection fields.
+- [AI detections](ai-detections.md): AI scraper registry and scoring, browser
+  plugin flags, vision and form analysis, named agents, LLM referrals, likely
+  referral estimates, traffic comparison, and AI report APIs.
 - [API keys](api-keys.md): scopes, property binding, key lifecycle, and every
   key-authenticated API route.
 - [README: decoy hosting, delivery receipts, and privacy](../README.md#decoy-links-and-endpoint-decoys):

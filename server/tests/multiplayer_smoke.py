@@ -2039,6 +2039,420 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         status, body, _ = raw_request(base, "/admin/backup.zip", headers=decoy_headers)
         assert status == 404, (status, body)
 
+        # ---------- AI detections ----------
+        status, body, _ = raw_request(base, "/admin/ai-detections")
+        assert status == 200 and "Admin console" in body, status
+        for ai_path in (
+            "/api/v1/admin/ai/summary",
+            "/api/v1/admin/ai/scrapers",
+            "/api/v1/admin/ai/referrals",
+            "/api/v1/admin/ai/traffic",
+            "/api/v1/admin/ai/detections",
+        ):
+            status, payload = request(base, ai_path)
+            assert status == 401, (ai_path, status, payload)
+            status, payload = request(base, ai_path, token=tokens[1])
+            assert status == 403, (ai_path, status, payload)
+        for report_name in ("summary", "scrapers", "referrals", "traffic"):
+            status, payload = request(
+                base, "/api/v1/admin/ai/" + report_name + "?period=1y", token=tokens[0]
+            )
+            assert status == 400, (report_name, status, payload)
+        for bad_filter in (
+            "source=bogus", "automation=bogus",
+            "automation=automated,bogus", "agent_impersonation=maybe",
+        ):
+            status, payload = request(
+                base, "/api/v1/admin/ai/detections?" + bad_filter, token=tokens[0]
+            )
+            assert status == 400, (bad_filter, status, payload)
+        status, payload = request(
+            base, "/api/v1/admin/ai/not-a-report", token=tokens[0]
+        )
+        assert status == 404, (status, payload)
+
+        # LLM referrals: referrer precedence, campaign tags, and likely referrals.
+        llm_referrals = (
+            ("smokeLlmRef0001", "/pricing", "https://www.perplexity.ai/",
+             "/pricing?utm_source=chatgpt.com", "Perplexity", "ai_search", "referer", "/pricing"),
+            ("smokeLlmRef0002", "/guide", "https://example.com/article",
+             "/guide?utm_source=chatgpt.com", "", "", "", "/guide"),
+            ("smokeLlmRef0003", "/docs", "",
+             "/docs?ref=gemini", "Gemini", "ai_assistant", "ref", "/docs"),
+            ("smokeLlmRef0004", "/claude-landing", "",
+             "/claude-landing?utm_medium=claude", "Claude", "ai_assistant", "utm_medium", "/claude-landing"),
+        )
+        for session, page, referrer, landing, platform, category, signal, landing_page in llm_referrals:
+            body_data = {"sessionId": session, "page": page, "landingPath": landing}
+            if referrer:
+                body_data["referrerOrigin"] = referrer
+            status, payload = request(base, "/api/v1/bot/heartbeat", "POST", body_data)
+            assert status == 200, (session, status, payload)
+            assert payload["aiPlatform"] == platform, (session, payload)
+            assert payload["aiCategory"] == category, (session, payload)
+            assert payload["referralSignal"] == signal, (session, payload)
+            assert payload["landingPage"] == landing_page, (session, payload)
+
+        # Edge sensor: AI scraper registry, missing Referer boost, LLM referral.
+        ai_gptbot_ua = "Mozilla/5.0 (compatible; GPTBot/9.9; +https://openai.com/gptbot)"
+        ai_google_extended_ua = (
+            "Mozilla/5.0 (compatible; Google-Extended/1.0; +https://www.google.com/searchabout)"
+        )
+        ai_diffbot_ua = "Mozilla/5.0 (compatible; Diffbot/1.0; +https://www.diffbot.com)"
+        ai_curl_ua = "curl/8.5.0-ai-smoke"
+        ai_browser_ua = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        raw_request(base, "/ai-test-page?ref=abc", headers={"User-Agent": ai_gptbot_ua})
+        raw_request(base, "/ai-extended-page", headers={"User-Agent": ai_google_extended_ua})
+        raw_request(base, "/ai-diffbot-page", headers={"User-Agent": ai_diffbot_ua})
+        raw_request(base, "/ai-curl-page", headers={
+            "User-Agent": ai_curl_ua,
+            "Referer": "https://example.com/start",
+        })
+        raw_request(base, "/ai-edge-ref-page", headers={
+            "User-Agent": ai_browser_ua,
+            "Accept": "text/html",
+            "Sec-CH-UA": '"Chromium";v="131", "Google Chrome";v="131"',
+            "Referer": "https://chatgpt.com/",
+        })
+
+        status, payload = request(
+            base, "/api/v1/admin/edge/requests?limit=100", token=tokens[0]
+        )
+        assert status == 200, (status, payload)
+        edge_rows = payload["requests"]
+        ai_gptbot_row = next(item for item in edge_rows
+                             if item["userAgent"] == ai_gptbot_ua)
+        assert ai_gptbot_row["aiScraperName"] == "GPTBot", ai_gptbot_row
+        assert ai_gptbot_row["aiScraperCategory"] == "training_crawler", ai_gptbot_row
+        assert ai_gptbot_row["aiScraperScore"] == 90, ai_gptbot_row
+        assert ai_gptbot_row["aiScraperConfidence"] == 0.95, ai_gptbot_row
+        extended_row = next(item for item in edge_rows
+                            if item["userAgent"] == ai_google_extended_ua)
+        assert extended_row["aiScraperName"] == "Google-Extended", extended_row
+        assert extended_row["aiScraperScore"] == 85, extended_row
+        diffbot_row = next(item for item in edge_rows
+                           if item["userAgent"] == ai_diffbot_ua)
+        assert diffbot_row["aiScraperName"] == "Diffbot", diffbot_row
+        assert diffbot_row["aiScraperCategory"] == "commercial_scraper", diffbot_row
+        assert diffbot_row["aiScraperScore"] == 75, diffbot_row
+        curl_row = next(item for item in edge_rows
+                        if item["userAgent"] == ai_curl_ua)
+        assert curl_row["aiScraperName"] == "cURL", curl_row
+        assert curl_row["aiScraperScore"] == 45, curl_row
+        edge_ref_row = next(item for item in edge_rows
+                            if item["path"] == "/ai-edge-ref-page")
+        assert edge_ref_row["llmPlatform"] == "ChatGPT", edge_ref_row
+        assert edge_ref_row["llmCategory"] == "ai_assistant", edge_ref_row
+        assert edge_ref_row["llmReferralSignal"] == "referer", edge_ref_row
+
+        # Likely referrals: assistant page fetch before a direct visit; ignored when
+        # the session is reported as a bot or when two assistants fetched the page.
+        raw_request(base, "/ai-landing", headers={"User-Agent": chatgpt_user_ua})
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": "smokeLikelyRef01", "page": "/ai-landing",
+            "landingPath": "/ai-landing",
+        })
+        assert status == 200 and payload["aiPlatform"] == "", (status, payload)
+        assert payload["likelyPlatform"] == "ChatGPT", (status, payload)
+        raw_request(base, "/ai-bot-landing", headers={"User-Agent": claude_user_ua})
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": "smokeLikelyBot001", "page": "/ai-bot-landing",
+            "landingPath": "/ai-bot-landing",
+        })
+        assert status == 200 and payload["likelyPlatform"] == "Claude", (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeLikelyBot001", "phase": "initial",
+            "page": "/ai-bot-landing", "flags": ["webdriver"],
+        })
+        assert status == 200 and payload["score"] == 40, (status, payload)
+        raw_request(base, "/ai-two-fetch", headers={"User-Agent": chatgpt_user_ua})
+        raw_request(base, "/ai-two-fetch", headers={"User-Agent": claude_user_ua})
+        status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
+            "sessionId": "smokeLikelyTwo01", "page": "/ai-two-fetch",
+            "landingPath": "/ai-two-fetch",
+        })
+        assert status == 200 and payload["aiPlatform"] == "", (status, payload)
+        assert payload["likelyPlatform"] == "", (status, payload)
+
+        # Bot detections: named plugin flags, zero-point wrapped flags, vision flags,
+        # named agents, form analysis points, and LLM referral metadata.
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000001", "phase": "initial", "page": "/ai-bot-page",
+            "flags": ["wrapped_fetch", "wrapped_xhr"],
+            "signals": {"aiBrowserPlugins": {"plugins": [], "observations": {
+                "wrapped_fetch": True, "wrapped_xhr": True}}},
+        })
+        assert status == 200 and payload["score"] == 0, (status, payload)
+        assert payload["form_analysis_score"] == 0, (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000002", "phase": "initial", "page": "/ai-plugins",
+            "flags": ["claude_extension", "chatgpt_extension", "monica_extension",
+                      "wrapped_fetch"],
+            "referrerOrigin": "https://chatgpt.com/",
+            "landingPath": "/ai-plugins?utm_source=chatgpt.com",
+            "signals": {"userAgent": "Mozilla/5.0", "aiBrowserPlugins": {
+                "plugins": ["claude", "chatgpt", "monica"],
+                "observations": {"wrapped_fetch": True, "wrapped_xhr": False}}},
+        })
+        assert status == 200 and payload["score"] == 40, (status, payload)
+        assert payload["automation"] == "likely_automated", payload
+        assert payload["ai_platform"] == "ChatGPT", payload
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000003", "phase": "initial", "page": "/ai-precedence",
+            "flags": ["claude_extension"],
+            "referrerOrigin": "https://example.com/post",
+            "landingPath": "/ai-precedence?utm_source=chatgpt.com",
+        })
+        assert status == 200 and payload["score"] == 15, (status, payload)
+        assert payload["ai_platform"] == "", payload
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000004", "phase": "initial", "page": "/ai-utm",
+            "flags": ["claude_extension"],
+            "landingPath": "/ai-utm?utm_source=chatgpt.com",
+        })
+        assert status == 200 and payload["ai_platform"] == "ChatGPT", (status, payload)
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000005", "phase": "initial", "page": "/ai-agent",
+            "flags": ["automation_framework"],
+            "signals": {"automationAgent": "browser-use", "automation": ["agent mark"]},
+        })
+        assert status == 200 and payload["score"] == 35, (status, payload)
+        assert payload["agent"] == "browser-use" and payload["automation"] == "automated", payload
+        for vision_session, vision_flag, vision_score in (
+            ("smokeAiBot0000006", "ghost_clicks", 45),
+            ("smokeAiBot0000007", "instant_clicks", 30),
+            ("smokeAiBot0000011", "clicks_no_pre_movement", 25),
+        ):
+            status, payload = request(base, "/api/v1/bot/detect", "POST", {
+                "sessionId": vision_session, "phase": "behavioral", "page": "/ai-vision",
+                "flags": [vision_flag],
+                "signals": {"behavior": {"clickAnalysis": {
+                    "ghostClicks": 2 if vision_flag == "ghost_clicks" else 0,
+                    "ghostClickRatio": 1.0 if vision_flag == "ghost_clicks" else 0,
+                    "instantClicks": 1 if vision_flag == "instant_clicks" else 0,
+                    "noPreMovement": 1 if vision_flag == "clicks_no_pre_movement" else 0}}},
+            })
+            assert status == 200 and payload["score"] == vision_score, (vision_flag, payload)
+        form_payload = {
+            "sessionId": "smokeAiBot0000008", "phase": "behavioral", "page": "/ai-form",
+            "flags": ["wrapped_fetch"],
+            "signals": {"behavior": {"formAnalysis": {
+                "suspiciousFields": [
+                    {"id": "email", "reason": "content_without_keyboard",
+                     "contentLength": 12, "confidence": 0.9},
+                    {"id": "name", "reason": "content_without_keyboard",
+                     "contentLength": 5, "confidence": 0.9},
+                    {"id": "notes", "reason": "high_dom_manipulation_ratio",
+                     "contentLength": 10, "confidence": 0.75},
+                    {"id": "notes", "reason": "abnormal_keydown_keyup_ratio",
+                     "contentLength": 10, "confidence": 0.8},
+                ],
+                "totalDomManipulations": 3, "totalFields": 3, "filledFields": 3,
+            }}},
+        }
+        status, payload = request(base, "/api/v1/bot/detect", "POST", form_payload)
+        assert status == 200, (status, payload)
+        assert payload["flags_score"] == 0 and payload["form_analysis_score"] == 100, payload
+        assert payload["score"] == 100 and payload["automation"] == "automated", payload
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000009", "phase": "behavioral", "page": "/ai-form-small",
+            "flags": [],
+            "signals": {"behavior": {"formAnalysis": {
+                "suspiciousFields": [{"id": "email", "reason": "content_without_keyboard",
+                                     "contentLength": 5, "confidence": 0.9}],
+                "totalDomManipulations": 1}}},
+        })
+        assert status == 200 and payload["form_analysis_score"] == 40, (status, payload)
+        assert payload["score"] == 40, payload
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000010", "phase": "initial", "page": "/ai-scanner",
+            "flags": ["ai_crawler"],
+            "referrerOrigin": "https://chatgpt.com/",
+            "signals": {"userAgent": ai_gptbot_ua},
+        })
+        assert status == 200 and payload["score"] == 50, (status, payload)
+        assert payload["ai_scraper_name"] == "GPTBot", payload
+        assert payload["ai_scraper_score"] == 85, payload
+        status, payload = request(base, "/api/v1/bot/detect", "POST", {
+            "sessionId": "smokeAiBot0000012", "phase": "initial", "page": "/ai-bad-ref",
+            "flags": [], "referrerOrigin": "javascript:alert(1)",
+        })
+        assert status == 400, (status, payload)
+
+        # AI reports and detection filters.
+        status, summary_ai = request(
+            base, "/api/v1/admin/ai/summary?period=30d", token=tokens[0]
+        )
+        assert status == 200, (status, summary_ai)
+        category_keys = [item["key"] for item in summary_ai["categories"]]
+        assert category_keys == [
+            "ai_scrapers", "ai_browser_plugins", "ai_agents", "vision_ai",
+            "llm_referrals", "ai_tools", "suspicious_signals",
+        ], category_keys
+        categories_by_key = {item["key"]: item for item in summary_ai["categories"]}
+        assert categories_by_key["ai_scrapers"]["needsServerSensor"] is True, summary_ai["categories"]
+        assert categories_by_key["ai_scrapers"]["count"] >= 4, summary_ai["categories"]
+        assert categories_by_key["ai_browser_plugins"]["count"] >= 3, summary_ai["categories"]
+        assert categories_by_key["ai_agents"]["count"] >= 1, summary_ai["categories"]
+        assert categories_by_key["vision_ai"]["count"] >= 3, summary_ai["categories"]
+        assert categories_by_key["llm_referrals"]["count"] >= 4, summary_ai["categories"]
+        assert categories_by_key["ai_tools"]["count"] >= 2, summary_ai["categories"]
+        assert categories_by_key["suspicious_signals"]["count"] >= 1, summary_ai["categories"]
+        plugins_summary = {item["flag"]: item for item in summary_ai["browserPlugins"]["plugins"]}
+        assert plugins_summary["claude_extension"]["points"] == 15, plugins_summary
+        assert plugins_summary["chatgpt_extension"]["detections"] >= 1, plugins_summary
+        assert plugins_summary["wrapped_fetch"]["points"] == 0, plugins_summary
+        assert summary_ai["browserPlugins"]["observations"][0]["detections"] >= 1, summary_ai
+        assert any(item["agent"] == "browser-use" for item in summary_ai["agents"]["counts"]), summary_ai["agents"]
+        assert summary_ai["vision"]["formAnalysisDetections"] >= 2, summary_ai["vision"]
+        assert summary_ai["vision"]["reasonCounts"]["content_without_keyboard"] >= 2, summary_ai["vision"]
+        assert summary_ai["totals"]["likelyReferrals"] >= 1, summary_ai["totals"]
+        assert summary_ai["totals"]["crawlToReferralLabel"] != "—", summary_ai["totals"]
+
+        status, scrapers_ai = request(
+            base, "/api/v1/admin/ai/scrapers?period=30d", token=tokens[0]
+        )
+        assert status == 200, (status, scrapers_ai)
+        registry = {item["name"]: item for item in scrapers_ai["registry"]}
+        for scraper_name, base_score in (
+            ("GPTBot", 85), ("ClaudeBot", 85), ("CCBot", 80), ("OAI-SearchBot", 80),
+            ("Googlebot", 30), ("Python Requests", 55), ("cURL", 45), ("Diffbot", 70),
+        ):
+            assert scraper_name in registry, scraper_name
+            assert registry[scraper_name]["baseScore"] == base_score, (scraper_name, registry[scraper_name])
+        assert registry["GPTBot"]["observedRequests"] >= 1, registry["GPTBot"]
+        assert registry["Diffbot"]["forged"] >= 0 and registry["Diffbot"]["proven"] >= 0, registry["Diffbot"]
+        assert any(item["path"] == "/ai-test-page" for item in scrapers_ai["crawledPages"]), scrapers_ai["crawledPages"]
+
+        status, referrals_ai = request(
+            base, "/api/v1/admin/ai/referrals?period=30d", token=tokens[0]
+        )
+        assert status == 200, (status, referrals_ai)
+        assert referrals_ai["totalReferrals"] >= 4, referrals_ai
+        assert referrals_ai["likelyTotal"] >= 1, referrals_ai
+        referral_platforms = {item["platform"]: item for item in referrals_ai["platforms"]}
+        assert referral_platforms["ChatGPT"]["referrals"] >= 1, referral_platforms
+        assert referral_platforms["ChatGPT"]["likely"] >= 1, referral_platforms
+        assert referral_platforms["Perplexity"]["category"] == "ai_search", referral_platforms
+        assert referral_platforms["Gemini"]["referrals"] >= 1, referral_platforms
+        assert referral_platforms["Claude"]["referrals"] >= 1, referral_platforms
+        assert "likely" not in referral_platforms["Claude"] or referral_platforms["Claude"]["likely"] == 0, referral_platforms["Claude"]
+        assert sum(item["referrals"] for item in referrals_ai["platforms"]) == referrals_ai["totalReferrals"], referrals_ai
+        assert referrals_ai["daily"] and referrals_ai["daily"][-1]["referrals"] >= 4, referrals_ai["daily"]
+        assert any(item["path"] == "/ai-landing" and item["likely"] >= 1
+                   for item in referrals_ai["topLandingPages"]), referrals_ai["topLandingPages"]
+        assert any("chatgpt.com" in item["domains"]
+                   for item in referrals_ai["supportedPlatforms"]), referrals_ai["supportedPlatforms"]
+
+        status, traffic_ai = request(
+            base, "/api/v1/admin/ai/traffic?period=30d", token=tokens[0]
+        )
+        assert status == 200, (status, traffic_ai)
+        assert traffic_ai["aiCrawls"] >= 3, traffic_ai
+        assert traffic_ai["aiReferrals"] == referrals_ai["totalReferrals"], traffic_ai
+        assert traffic_ai["likelyReferrals"] == referrals_ai["likelyTotal"], traffic_ai
+        assert traffic_ai["crawlToReferral"] is not None, traffic_ai
+        assert traffic_ai["crawlToReferralLabel"] != "—", traffic_ai
+        operators = {item["operator"]: item for item in traffic_ai["operators"]}
+        assert operators["OpenAI"]["crawls"] >= 1, operators
+        assert operators["OpenAI"]["referrals"] >= 1, operators
+        assert operators["Anthropic"]["referrals"] >= 1, operators
+        assert operators["Perplexity"]["crawls"] >= 0, operators
+
+        status, bot_detections_ai = request(
+            base, "/api/v1/admin/ai/detections?source=bot_scanner&limit=200", token=tokens[0]
+        )
+        assert status == 200, (status, bot_detections_ai)
+        bot_rows = bot_detections_ai["detections"]
+        assert bot_rows and all(item["source"] == "bot_scanner" for item in bot_rows), bot_rows[:1]
+        form_row = next(item for item in bot_rows
+                        if item["sessionId"] == "smokeAiBot0000008")
+        assert form_row["score"] == 100 and form_row["unified_score"] == 100, form_row
+        assert form_row["score_components"]["form_analysis_score"] == 100, form_row
+        assert form_row["score_components"]["bot_flags_score"] == 0, form_row
+        assert form_row["metadata"]["triggers"] == ["wrapped_fetch"], form_row["metadata"]
+        assert len(form_row["metadata"]["behavior"]["formAnalysis"]["suspiciousFields"]) == 4, form_row
+        referral_row = next(item for item in bot_rows
+                            if item["sessionId"] == "smokeAiBot0000002")
+        assert referral_row["metadata"]["is_llm_referral"] == "true", referral_row["metadata"]
+        assert referral_row["metadata"]["llm_platform"] == "ChatGPT", referral_row["metadata"]
+        assert referral_row["metadata"]["llm_category"] == "ai_assistant", referral_row["metadata"]
+        assert referral_row["metadata"]["llm_referral_signal"] == "referer", referral_row["metadata"]
+        assert referral_row["metadata"]["aiBrowserPlugins"]["plugins"] == ["claude", "chatgpt", "monica"], referral_row
+        assert referral_row["metadata"]["aiBrowserPlugins"]["observations"]["wrapped_fetch"] is True, referral_row
+        precedence_row = next(item for item in bot_rows
+                              if item["sessionId"] == "smokeAiBot0000003")
+        assert precedence_row["is_llm_referral"] is False, precedence_row
+        assert precedence_row["metadata"].get("is_llm_referral") != "true", precedence_row["metadata"]
+        utm_row = next(item for item in bot_rows if item["sessionId"] == "smokeAiBot0000004")
+        assert utm_row["metadata"]["is_llm_referral"] == "true", utm_row["metadata"]
+        assert utm_row["metadata"]["llm_referral_signal"] == "utm_source", utm_row["metadata"]
+        agent_row = next(item for item in bot_rows if item["sessionId"] == "smokeAiBot0000005")
+        assert agent_row["agent"] == "browser-use", agent_row
+        assert agent_row["automation"]["value"] == "automated", agent_row["automation"]
+        assert agent_row["automation"]["agent"] == "browser-use", agent_row
+        assert agent_row["metadata"]["automation"]["agent"] == "browser-use", agent_row["metadata"]
+        wrapped_row = next(item for item in bot_rows if item["sessionId"] == "smokeAiBot0000001")
+        assert wrapped_row["flags"] == ["wrapped_fetch", "wrapped_xhr"], wrapped_row
+        assert wrapped_row["score"] == 0, wrapped_row
+        scanner_row = next(item for item in bot_rows if item["sessionId"] == "smokeAiBot0000010")
+        assert scanner_row["ai_scraper_name"] == "GPTBot", scanner_row
+        assert scanner_row["score_components"]["ai_scraper_score"] == 85, scanner_row
+        assert scanner_row["score_components"]["ai_scraper_confidence"] == 0.95, scanner_row
+        assert scanner_row["score_components"]["ai_scraper_category"] == "training_crawler", scanner_row
+
+        status, edge_ai = request(
+            base, "/api/v1/admin/ai/detections?source=edge_worker&ai_scraper_name=GPTBot&limit=200",
+            token=tokens[0],
+        )
+        assert status == 200, (status, edge_ai)
+        assert edge_ai["detections"], edge_ai
+        assert all(item["source"] == "edge_worker" and item["ai_scraper_name"] == "GPTBot"
+                   for item in edge_ai["detections"]), edge_ai["detections"][:1]
+        assert all(item["score_components"]["ai_scraper_score"] >= 85
+                   and item["threat_category"] == "crawler" for item in edge_ai["detections"]), edge_ai["detections"][0]
+        assert any(item["requested_path"] == "/ai-test-page"
+                   for item in edge_ai["detections"]), edge_ai["detections"][0]
+        status, auto_ai = request(
+            base, "/api/v1/admin/ai/detections?automation=automated,likely_automated&limit=200",
+            token=tokens[0],
+        )
+        assert status == 200, (status, auto_ai)
+        assert auto_ai["detections"], auto_ai
+        assert all(item["automation"]["value"] in ("automated", "likely_automated")
+                   for item in auto_ai["detections"]), auto_ai["detections"][:1]
+        assert any(item["sessionId"] == "smokeAiBot0000005" for item in auto_ai["detections"]), auto_ai
+        status, named_ai = request(
+            base, "/api/v1/admin/ai/detections?agent=browser-use&limit=200", token=tokens[0]
+        )
+        assert status == 200, (status, named_ai)
+        assert named_ai["detections"] and all(item["agent"] == "browser-use" for item in named_ai["detections"]), named_ai
+        with sqlite3.connect(os.path.join(data_dir, "test.sqlite")) as admin_db:
+            admin_db.execute(
+                "UPDATE edge_requests SET verdict = 'agent_impersonation' WHERE id = ?",
+                (curl_row["id"],),
+            )
+            admin_db.commit()
+        status, forged_ai = request(
+            base, "/api/v1/admin/ai/detections?agent_impersonation=true&limit=200", token=tokens[0]
+        )
+        assert status == 200, (status, forged_ai)
+        assert any(item["uid"] == f"edge:{curl_row['id']}" and item["agent_impersonation"] is True
+                   and item["verdict"] == "agent_impersonation"
+                   for item in forged_ai["detections"]), forged_ai["detections"][:3]
+        assert all(item["source"] == "edge_worker" for item in forged_ai["detections"]), forged_ai["detections"][:1]
+        status, heartbeat_ai = request(
+            base, "/api/v1/admin/bot/heartbeats?limit=100", token=tokens[0]
+        )
+        assert status == 200, (status, heartbeat_ai)
+        likely_heartbeat = next(item for item in heartbeat_ai["heartbeats"]
+                                if item["sessionId"] == "smokeLikelyRef01")
+        assert likely_heartbeat["likelyPlatform"] == "ChatGPT", likely_heartbeat
+        assert likely_heartbeat["landingPage"] == "/ai-landing", likely_heartbeat
+
         status, game = request(
             base, "/api/v1/games", "POST",
             {"name": "Multiplayer smoke test", "description": "", "maxPlayers": 4},

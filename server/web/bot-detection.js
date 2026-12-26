@@ -63,6 +63,25 @@
     ai_writing_extension: 10,
     ai_other_signal: 8,
     mutation_observer_modified: 5,
+    claude_extension: 15,
+    chatgpt_extension: 15,
+    copilot_extension: 15,
+    gemini_extension: 15,
+    perplexity_extension: 15,
+    monica_extension: 10,
+    jasper_extension: 10,
+    writesonic_extension: 10,
+    merlin_extension: 10,
+    sider_extension: 10,
+    maxai_extension: 10,
+    generic_ai_extension: 8,
+    ai_context_menu: 8,
+    modified_mutation_observer: 5,
+    wrapped_fetch: 0,
+    wrapped_xhr: 0,
+    ghost_clicks: 45,
+    instant_clicks: 30,
+    clicks_no_pre_movement: 25,
     extension_click: 40,
     extension_click_ratio: 25,
     honeypot: 60
@@ -80,13 +99,39 @@
   };
 
   var AI_CRAWLER_PATTERN =
-    /GPTBot|ClaudeBot|PerplexityBot|CCBot|OAI-SearchBot|anthropic-ai|Googlebot|Bingbot/i;
+    /GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|Claude-User|Claude-SearchBot|anthropic-ai|PerplexityBot|Perplexity-User|CCBot|Google-Extended|Applebot-Extended|Bytespider|Amazonbot|Meta-ExternalAgent|Meta-ExternalFetcher|FacebookBot|cohere-ai|YouBot|Diffbot|Googlebot|Bingbot/i;
 
-  var AI_EXTENSION_GROUPS = {
-    assistant: ['claude', 'chatgpt', 'openai', 'copilot', 'gemini', 'perplexity'],
-    writing: ['jasper', 'writesonic', 'copy.ai', 'rytr', 'grammarly', 'quillbot'],
-    other: ['monica', 'sider', 'merlin', 'maxai', 'harpa']
-  };
+  var AI_PLUGIN_DEFINITIONS = [
+    { id: 'claude', flag: 'claude_extension', globals: ['claude', '__claude', '__claudeExtension'], tokens: ['claude-extension', 'claude_extension', 'claude-ai'] },
+    { id: 'chatgpt', flag: 'chatgpt_extension', globals: ['chatgpt', '__chatgpt', '__chatgptExtension'], tokens: ['chatgpt-extension', 'chatgpt_extension', 'chatgpt-sidebar', 'openai-extension'] },
+    { id: 'copilot', flag: 'copilot_extension', globals: ['copilot', '__copilot', '__copilotExtension'], tokens: ['copilot-extension', 'copilot_extension', 'bing-copilot'] },
+    { id: 'gemini', flag: 'gemini_extension', globals: ['gemini', '__gemini', '__geminiExtension'], tokens: ['gemini-extension', 'gemini_extension'] },
+    { id: 'perplexity', flag: 'perplexity_extension', globals: ['perplexity', '__perplexity', '__perplexityExtension'], tokens: ['perplexity-extension', 'perplexity_extension'] },
+    { id: 'monica', flag: 'monica_extension', globals: ['monica', '__monica', '__monicaExtension'], tokens: ['monica-extension', 'monica_extension', 'monica-ai'] },
+    { id: 'jasper', flag: 'jasper_extension', globals: ['jasper', '__jasper', '__jasperExtension'], tokens: ['jasper-extension', 'jasper_extension'] },
+    { id: 'writesonic', flag: 'writesonic_extension', globals: ['writesonic', '__writesonic', '__writesonicExtension'], tokens: ['writesonic-extension', 'writesonic_extension'] },
+    { id: 'merlin', flag: 'merlin_extension', globals: ['merlin', '__merlin', '__merlinExtension'], tokens: ['merlin-extension', 'merlin_extension', 'merlin-ai'] },
+    { id: 'sider', flag: 'sider_extension', globals: ['sider', '__sider', '__siderExtension'], tokens: ['sider-extension', 'sider_extension', 'sider-ai'] },
+    { id: 'maxai', flag: 'maxai_extension', globals: ['maxai', '__maxai', '__maxaiExtension'], tokens: ['maxai-extension', 'maxai_extension', 'max-ai-extension'] }
+  ];
+
+  var AI_AGENT_DEFINITIONS = [
+    { name: 'browser-use', globals: ['__browser_use', 'browserUse', '__browserUse'], attributes: ['data-browser-use', 'data-browser-use-agent'], tokens: ['browser-use', 'browser_use', 'browseruse'] },
+    { name: 'ChatGPT Codex', globals: ['__codex', '__chatgpt_codex', '__chatgptCodex'], attributes: ['data-chatgpt-codex', 'data-codex-agent', 'data-codex'], tokens: ['chatgpt-codex', 'codex-agent'] },
+    { name: 'Kimi', globals: ['__kimi_agent', '__kimiAgent', 'kimiAgent'], attributes: ['data-kimi-agent', 'data-kimi-automation'], tokens: ['kimi-agent', 'kimi_agent'] },
+    { name: 'Manus', globals: ['__manus', 'manusAgent', '__manus_agent'], attributes: ['data-manus', 'data-manus-agent'], tokens: ['manus-agent', 'manus_agent'] },
+    { name: 'Nanobrowser', globals: ['__nanobrowser', '__nano_browser'], attributes: ['data-nanobrowser', 'data-nano-browser'], tokens: ['nanobrowser', 'nano-browser'] },
+    { name: "Perplexity Comet's agent", globals: ['__cometAgent', '__perplexity_comet_agent', '__comet_agent'], attributes: ['data-comet-agent', 'data-perplexity-comet-agent'], tokens: ['comet-agent', 'comet_agent'] },
+    { name: 'Skyvern', globals: ['__skyvern', '__skyvernAgent'], attributes: ['data-skyvern', 'data-skyvern-agent'], tokens: ['skyvern'] },
+    { name: 'Stagehand', globals: ['__stagehand', '__stagehandAgent'], attributes: ['data-stagehand', 'data-stagehand-agent'], tokens: ['stagehand'] },
+    { name: 'Thunderbit', globals: ['__thunderbit', '__thunderbitAgent'], attributes: ['data-thunderbit-agent', 'data-thunderbit-automation'], tokens: ['thunderbit-agent', 'thunderbit_agent'] },
+    { name: 'older Claude in Chrome', globals: ['__claudeChrome', '__claude_in_chrome', '__claudeChromeAgent'], attributes: ['data-claude-chrome', 'data-claude-in-chrome'], tokens: ['claude-in-chrome', 'claude-chrome-agent'] }
+  ];
+
+  var NO_POINT_AI_TOOLS = [
+    { name: 'Google Antigravity', globals: ['__antigravity', 'antigravity'], attributes: ['data-antigravity'] },
+    { name: 'Cursor built-in browser', globals: ['__cursorBrowser', '__cursor_browser'], attributes: ['data-cursor-browser'] }
+  ];
 
   var immediateFlags = {};
   var behaviorFlags = {};
@@ -101,6 +146,7 @@
     headless: [],
     fingerprints: {},
     behavior: {},
+    aiBrowserPlugins: { plugins: [], observations: {} },
     observations: {}
   };
   var ua = '';
@@ -108,7 +154,7 @@
   signals.userAgent = ua.slice(0, 300);
 
   function addFlag(map, flag) {
-    if (WEIGHTS[flag]) map[flag] = true;
+    if (Object.prototype.hasOwnProperty.call(WEIGHTS, flag)) map[flag] = true;
   }
 
   function flagList(map) {
@@ -226,10 +272,12 @@
           tags.push(encodeURIComponent(keys[k]) + '=' + encodeURIComponent(values[v]));
         }
       }
-      if (tags.length) {
-        out.landingPath = ((window.location.pathname || '/') + '?' + tags.join('&')).slice(0, 512);
-      }
-    } catch (e) {}
+      var landing = window.location.pathname || '/';
+      if (tags.length) landing += '?' + tags.join('&');
+      out.landingPath = landing.slice(0, 512);
+    } catch (e) {
+      out.landingPath = pagePath();
+    }
     return out;
   }
 
@@ -245,13 +293,17 @@
   }
 
   function sendDetection(phase, flags) {
-    postJson(DETECT_ENDPOINT, {
+    var payload = {
       sessionId: sessionId,
       phase: phase,
       page: pagePath(),
       flags: flags,
       signals: signals
-    });
+    };
+    var referral = referralPayload();
+    if (referral.referrerOrigin) payload.referrerOrigin = referral.referrerOrigin;
+    if (referral.landingPath) payload.landingPath = referral.landingPath;
+    postJson(DETECT_ENDPOINT, payload);
   }
 
   function requestClearance(flags) {
@@ -443,54 +495,241 @@
 
   function collectExtensions() {
     var found = {};
-    try {
-      var nodes = document.querySelectorAll(
-        '[id], [class], [data-testid], [data-extension], [data-ai-context]');
-      var limit = Math.min(nodes.length, 800);
-      for (var i = 0; i < limit; i++) {
-        var node = nodes[i];
-        var label = (((node.id || '') + ' ' +
+    var scannedNodes = 0;
+    var shadowRoots = 0;
+    var globalHits = [];
+    var labels = [];
+    function nodeLabel(node) {
+      var label = '';
+      try {
+        label = ((node.id || '') + ' ' +
           (typeof node.className === 'string' ? node.className : '') + ' ' +
+          (node.tagName || '') + ' ' +
           (node.getAttribute('data-testid') || '') + ' ' +
           (node.getAttribute('data-extension') || '') + ' ' +
-          (node.getAttribute('data-ai-context') || '')).toLowerCase());
-        if (!label) continue;
-        for (var group in AI_EXTENSION_GROUPS) {
-          if (!Object.prototype.hasOwnProperty.call(AI_EXTENSION_GROUPS, group)) continue;
-          var names = AI_EXTENSION_GROUPS[group];
-          for (var n = 0; n < names.length; n++) {
-            if (label.indexOf(names[n]) !== -1) found[group] = true;
+          (node.getAttribute('data-ai-context') || '') + ' ' +
+          (node.getAttribute('data-ai-extension') || '')).toLowerCase();
+      } catch (e) {}
+      return label;
+    }
+    function scanNode(node, depth) {
+      if (!node || scannedNodes >= 800) return;
+      scannedNodes++;
+      var label = nodeLabel(node);
+      if (label) labels.push(label);
+      try {
+        if (node.shadowRoot && depth < 3) {
+          shadowRoots++;
+          var shadowNodes = node.shadowRoot.querySelectorAll ?
+            node.shadowRoot.querySelectorAll('*') : [];
+          var shadowLimit = Math.min(shadowNodes.length, 200);
+          for (var s = 0; s < shadowLimit; s++) scanNode(shadowNodes[s], depth + 1);
+        }
+      } catch (e) {}
+      try {
+        if (node.children) {
+          var childLimit = Math.min(node.children.length, 80);
+          for (var c = 0; c < childLimit && scannedNodes < 800; c++) {
+            scanNode(node.children[c], depth + 1);
+          }
+        }
+      } catch (e) {}
+    }
+    try {
+      var nodes = document.querySelectorAll(
+        '[id], [class], [data-testid], [data-extension], [data-ai-context], [data-ai-extension], [data-ai-context-menu]');
+      var limit = Math.min(nodes.length, 400);
+      for (var i = 0; i < limit && scannedNodes < 800; i++) scanNode(nodes[i], 0);
+      if (document.documentElement) scanNode(document.documentElement, 0);
+    } catch (e) {}
+    for (var p = 0; p < AI_PLUGIN_DEFINITIONS.length; p++) {
+      var def = AI_PLUGIN_DEFINITIONS[p];
+      var hit = false;
+      for (var g = 0; g < def.globals.length && !hit; g++) {
+        try {
+          if (typeof window[def.globals[g]] !== 'undefined') {
+            hit = true;
+            globalHits.push(def.globals[g]);
+          }
+        } catch (e) {}
+      }
+      if (!hit) {
+        for (var l = 0; l < labels.length && !hit; l++) {
+          for (var t = 0; t < def.tokens.length; t++) {
+            if (labels[l].indexOf(def.tokens[t]) !== -1) { hit = true; break; }
           }
         }
       }
+      try {
+        var rootAttrs = document.documentElement && document.documentElement.attributes;
+        if (!hit && rootAttrs) {
+          for (var a = 0; a < rootAttrs.length; a++) {
+            var attrName = (rootAttrs[a].name || '').toLowerCase();
+            if (attrName.indexOf(def.id) !== -1 && attrName.indexOf('data-') === 0) hit = true;
+          }
+        }
+      } catch (e) {}
+      if (hit) {
+        found[def.id] = true;
+        addFlag(immediateFlags, def.flag);
+      }
+    }
+    var contextMenu = false;
+    try {
+      if (window.__aiContextMenu || document.querySelector(
+          '[data-ai-context-menu], [class*="ai-context-menu"], [id*="ai-context-menu"]')) {
+        contextMenu = true;
+        addFlag(immediateFlags, 'ai_context_menu');
+      }
     } catch (e) {}
-    if (found.assistant) addFlag(immediateFlags, 'ai_extension_assistant');
-    if (found.writing) addFlag(immediateFlags, 'ai_writing_extension');
-    if (found.other) addFlag(immediateFlags, 'ai_other_signal');
+    var thunderbit = false;
+    try {
+      if (typeof window.thunderbit !== 'undefined' || typeof window.__thunderbit !== 'undefined') {
+        thunderbit = true;
+      } else {
+        for (var l2 = 0; l2 < labels.length && !thunderbit; l2++) {
+          if (labels[l2].indexOf('thunderbit') !== -1) thunderbit = true;
+        }
+      }
+    } catch (e) {}
+    if (thunderbit) addFlag(immediateFlags, 'generic_ai_extension');
+    if (contextMenu) addFlag(immediateFlags, 'generic_ai_extension');
+    var modifiedObserver = false;
     try {
       if (typeof window.MutationObserver === 'function') {
         var source = Function.prototype.toString.call(window.MutationObserver);
         if (source.indexOf('[native code]') === -1) {
-          addFlag(immediateFlags, 'mutation_observer_modified');
+          modifiedObserver = true;
+          addFlag(immediateFlags, 'modified_mutation_observer');
         }
       }
     } catch (e) {}
+    var pluginIds = [];
+    for (var key in found) {
+      if (Object.prototype.hasOwnProperty.call(found, key) && found[key]) pluginIds.push(key);
+    }
+    signals.aiBrowserPlugins = {
+      plugins: pluginIds,
+      observations: {
+        wrapped_fetch: false,
+        wrapped_xhr: false,
+        modified_mutation_observer: modifiedObserver,
+        ai_context_menu: contextMenu,
+        scannedNodes: scannedNodes,
+        shadowRoots: shadowRoots,
+        globals: globalHits.slice(0, 12)
+      }
+    };
+    signals.observations.pluginGlobals = globalHits.slice(0, 12);
   }
 
   function observeWrappedApis() {
+    var wrappedFetch = false;
+    var wrappedXhr = false;
     try {
       if (typeof window.fetch === 'function') {
-        signals.observations.fetchWrapped =
-          Function.prototype.toString.call(window.fetch).indexOf('[native code]') === -1;
+        wrappedFetch = Function.prototype.toString.call(window.fetch)
+          .indexOf('[native code]') === -1;
       }
     } catch (e) {}
     try {
       if (window.XMLHttpRequest && XMLHttpRequest.prototype &&
           XMLHttpRequest.prototype.open) {
-        signals.observations.xhrWrapped = Function.prototype.toString
+        wrappedXhr = Function.prototype.toString
           .call(XMLHttpRequest.prototype.open).indexOf('[native code]') === -1;
       }
     } catch (e) {}
+    signals.observations.fetchWrapped = wrappedFetch;
+    signals.observations.xhrWrapped = wrappedXhr;
+    if (!signals.aiBrowserPlugins || !signals.aiBrowserPlugins.observations) {
+      signals.aiBrowserPlugins = { plugins: [], observations: {} };
+    }
+    signals.aiBrowserPlugins.observations.wrapped_fetch = wrappedFetch;
+    signals.aiBrowserPlugins.observations.wrapped_xhr = wrappedXhr;
+    if (wrappedFetch) addFlag(immediateFlags, 'wrapped_fetch');
+    if (wrappedXhr) addFlag(immediateFlags, 'wrapped_xhr');
+  }
+
+  function collectAgentMarks() {
+    var markerText = [];
+    try {
+      var root = document.documentElement;
+      if (root) {
+        var rootAttrs = root.attributes || [];
+        for (var a = 0; a < rootAttrs.length; a++) {
+          var attrName = (rootAttrs[a].name || '').toLowerCase();
+          if (attrName.indexOf('data-') === 0) {
+            markerText.push(attrName + '=' + (rootAttrs[a].value || '').toLowerCase());
+          }
+        }
+      }
+      var selectorParts = [];
+      for (var d = 0; d < AI_AGENT_DEFINITIONS.length; d++) {
+        for (var at = 0; at < AI_AGENT_DEFINITIONS[d].attributes.length; at++) {
+          selectorParts.push('[' + AI_AGENT_DEFINITIONS[d].attributes[at] + ']');
+        }
+      }
+      for (var nd = 0; nd < NO_POINT_AI_TOOLS.length; nd++) {
+        for (var na = 0; na < NO_POINT_AI_TOOLS[nd].attributes.length; na++) {
+          selectorParts.push('[' + NO_POINT_AI_TOOLS[nd].attributes[na] + ']');
+        }
+      }
+      selectorParts.push('[data-ai-agent]', '[data-automation-agent]', '[data-agent-name]');
+      var marked = document.querySelectorAll(selectorParts.join(','));
+      var limit = Math.min(marked.length, 100);
+      for (var m = 0; m < limit; m++) {
+        var node = marked[m];
+        var attrs = node.attributes || [];
+        for (var x = 0; x < attrs.length; x++) {
+          markerText.push((attrs[x].name || '').toLowerCase() + '=' +
+            (attrs[x].value || '').toLowerCase());
+        }
+      }
+    } catch (e) {}
+    var joined = markerText.join(' ');
+    var foundAgents = [];
+    for (var i = 0; i < AI_AGENT_DEFINITIONS.length; i++) {
+      var def = AI_AGENT_DEFINITIONS[i];
+      var hit = false;
+      for (var g = 0; g < def.globals.length && !hit; g++) {
+        try {
+          if (typeof window[def.globals[g]] !== 'undefined') hit = true;
+        } catch (e) {}
+      }
+      try {
+        for (var a2 = 0; a2 < def.attributes.length && !hit; a2++) {
+          if (document.querySelector('[' + def.attributes[a2] + ']')) hit = true;
+        }
+      } catch (e) {}
+      if (!hit) {
+        for (var t = 0; t < def.tokens.length && !hit; t++) {
+          if (joined.indexOf(def.tokens[t]) !== -1) hit = true;
+        }
+      }
+      if (hit) foundAgents.push(def.name);
+    }
+    if (foundAgents.length) {
+      signals.automationAgent = foundAgents[0];
+      signals.observations.agentMarks = foundAgents.slice(0, 8);
+      addFlag(immediateFlags, 'automation_framework');
+    }
+    var noPoint = [];
+    for (var n = 0; n < NO_POINT_AI_TOOLS.length; n++) {
+      var tool = NO_POINT_AI_TOOLS[n];
+      var present = false;
+      for (var ng = 0; ng < tool.globals.length && !present; ng++) {
+        try {
+          if (typeof window[tool.globals[ng]] !== 'undefined') present = true;
+        } catch (e) {}
+      }
+      try {
+        for (var nattr = 0; nattr < tool.attributes.length && !present; nattr++) {
+          if (document.querySelector('[' + tool.attributes[nattr] + ']')) present = true;
+        }
+      } catch (e) {}
+      if (present) noPoint.push(tool.name);
+    }
+    if (noPoint.length) signals.observations.noPointTools = noPoint.slice(0, 8);
   }
 
   function observeBrowserType() {
@@ -547,7 +786,22 @@
     syntheticMouse: false,
     syntheticClicks: 0,
     extensionClicks: 0,
-    totalClicks: 0
+    totalClicks: 0,
+    trustedClicks: 0,
+    ghostClicks: 0,
+    instantClicks: 0,
+    noPreMovementClicks: 0,
+    ghostReported: false
+  };
+
+  var formState = {
+    fields: {},
+    order: [],
+    domManipulations: 0,
+    keydowns: 0,
+    keyups: 0,
+    inputEvents: 0,
+    fieldCounter: 0
   };
 
   function onMouseMove(event) {
@@ -569,6 +823,17 @@
     } catch (e) {}
   }
 
+  function clickAnalysisSummary() {
+    var total = behavior.trustedClicks || 0;
+    var ghost = behavior.ghostClicks || 0;
+    return {
+      ghostClicks: ghost,
+      ghostClickRatio: total > 0 ? Math.round((ghost / total) * 100) / 100 : 0,
+      instantClicks: behavior.instantClicks || 0,
+      noPreMovement: behavior.noPreMovementClicks || 0
+    };
+  }
+
   function onClick(event) {
     try {
       behavior.totalClicks++;
@@ -583,16 +848,50 @@
         if (!recentKey) behavior.syntheticClicks++;
         return;
       }
-      if (event.detail === 0) return;
-      if (behavior.clicks.length < MAX_SAMPLES) {
-        behavior.clicks.push({
-          x: event.clientX,
-          y: event.clientY,
-          t: now(),
-          lastMove: behavior.lastMoveTime,
-          movesBefore: behavior.mouseMoves.length
-        });
+      if (event.detail === 0 || isMobile()) return;
+      var clickTime = now();
+      var moves = behavior.mouseMoves;
+      var nearInWindow = false;
+      var nearEver = false;
+      for (var m = moves.length - 1; m >= 0; m--) {
+        var mv = moves[m];
+        if (mv.t > clickTime) continue;
+        var dx = mv.x - event.clientX;
+        var dy = mv.y - event.clientY;
+        if (dx * dx + dy * dy > 10000) continue;
+        nearEver = true;
+        if (clickTime - mv.t <= 2000) nearInWindow = true;
       }
+      var click = {
+        x: event.clientX,
+        y: event.clientY,
+        t: clickTime,
+        lastMove: behavior.lastMoveTime,
+        movesBefore: moves.length,
+        ghost: !nearInWindow,
+        instant: behavior.lastMoveTime !== null &&
+          (clickTime - behavior.lastMoveTime) < 5,
+        noPreMovement: !nearEver
+      };
+      behavior.trustedClicks++;
+      if (click.ghost) behavior.ghostClicks++;
+      if (click.instant) behavior.instantClicks++;
+      if (click.noPreMovement) behavior.noPreMovementClicks++;
+      if (behavior.clicks.length < MAX_SAMPLES) behavior.clicks.push(click);
+      if (click.ghost) {
+        addFlag(behaviorFlags, 'ghost_clicks');
+        if (behavior.ghostClicks >= 2 && !behavior.ghostReported) {
+          behavior.ghostReported = true;
+          if (behavior.noPreMovementClicks > 0) {
+            addFlag(behaviorFlags, 'clicks_no_pre_movement');
+          }
+          if (behavior.instantClicks > 0) addFlag(behaviorFlags, 'instant_clicks');
+          signals.behavior.clickAnalysis = clickAnalysisSummary();
+          sendDetection('behavioral', mergedFlagList());
+        }
+      }
+      if (click.instant) addFlag(behaviorFlags, 'instant_clicks');
+      if (click.noPreMovement) addFlag(behaviorFlags, 'clicks_no_pre_movement');
     } catch (e) {}
   }
 
@@ -673,28 +972,228 @@
 
   function analyzeClicks(mobile) {
     if (!mobile) {
-      var moves = behavior.mouseMoves;
-      var instantClick = false;
-      var ghostClick = false;
-      var noPreMove = false;
-      for (var i = 0; i < behavior.clicks.length; i++) {
-        var click = behavior.clicks[i];
-        if (click.lastMove !== null && (click.t - click.lastMove) < 5) instantClick = true;
-        if (click.movesBefore === 0) noPreMove = true;
-        var near = false;
-        for (var m = 0; m < moves.length; m++) {
-          var dx = moves[m].x - click.x;
-          var dy = moves[m].y - click.y;
-          if (dx * dx + dy * dy <= 1600) { near = true; break; }
-        }
-        if (!near) ghostClick = true;
+      if (behavior.ghostClicks > 0) addFlag(behaviorFlags, 'ghost_clicks');
+      if (behavior.instantClicks > 0) addFlag(behaviorFlags, 'instant_clicks');
+      if (behavior.noPreMovementClicks > 0) {
+        addFlag(behaviorFlags, 'clicks_no_pre_movement');
       }
-      if (instantClick) addFlag(behaviorFlags, 'click_instant');
-      if (noPreMove) addFlag(behaviorFlags, 'click_no_pre_move');
-      if (ghostClick) addFlag(behaviorFlags, 'click_ghost');
     }
+    signals.behavior.clickAnalysis = clickAnalysisSummary();
     if (behavior.syntheticMouse) addFlag(behaviorFlags, 'synthetic_mouse_move');
     if (behavior.syntheticClicks > 0) addFlag(behaviorFlags, 'synthetic_click');
+  }
+
+  // ---- Form analyzer --------------------------------------------------------
+
+  function editableField(target) {
+    if (!target || !target.tagName) return null;
+    var tag = target.tagName.toLowerCase();
+    if (tag === 'input') {
+      var type = (target.type || 'text').toLowerCase();
+      if (type === 'hidden' || type === 'password' || type === 'checkbox' ||
+          type === 'radio' || type === 'submit' || type === 'button' ||
+          type === 'file' || type === 'image' || type === 'reset') return null;
+      return target;
+    }
+    if (tag === 'textarea' || tag === 'select') return target;
+    try {
+      if (target.isContentEditable || target.getAttribute('contenteditable') === 'true' ||
+          target.getAttribute('contenteditable') === '') return target;
+    } catch (e) {}
+    return null;
+  }
+
+  function fieldIdentifier(element) {
+    var id = '';
+    try {
+      id = element.id || element.getAttribute('name') ||
+        element.getAttribute('aria-label') || element.getAttribute('placeholder') || '';
+    } catch (e) {}
+    if (!id) {
+      if (!element.__klyroFormIndex) {
+        element.__klyroFormIndex = 'field-' + (++formState.fieldCounter);
+      }
+      id = element.__klyroFormIndex;
+    }
+    return String(id).slice(0, 80);
+  }
+
+  function ensureField(element) {
+    if (!element) return null;
+    var key = fieldIdentifier(element);
+    if (!formState.fields[key]) {
+      formState.fields[key] = {
+        id: key,
+        element: element,
+        keydowns: 0,
+        keyups: 0,
+        inputs: 0
+      };
+      formState.order.push(key);
+    }
+    return formState.fields[key];
+  }
+
+  function fieldContentLength(element) {
+    if (!element) return 0;
+    try {
+      if (element.isContentEditable || element.getAttribute('contenteditable') === 'true' ||
+          element.getAttribute('contenteditable') === '') {
+        return (element.textContent || '').length;
+      }
+      return String(element.value || '').length;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function scanFormFields() {
+    try {
+      var nodes = document.querySelectorAll(
+        'input, textarea, select, [contenteditable=""], [contenteditable="true"]');
+      var limit = Math.min(nodes.length, 80);
+      for (var i = 0; i < limit; i++) {
+        if (editableField(nodes[i])) ensureField(nodes[i]);
+      }
+    } catch (e) {}
+  }
+
+  function onFormKeyDown(event) {
+    try {
+      formState.keydowns++;
+      var field = editableField(event.target);
+      if (field) ensureField(field).keydowns++;
+    } catch (e) {}
+  }
+
+  function onFormKeyUp(event) {
+    try {
+      formState.keyups++;
+      var field = editableField(event.target);
+      if (field) ensureField(field).keyups++;
+    } catch (e) {}
+  }
+
+  function onFormInput(event) {
+    try {
+      formState.inputEvents++;
+      var field = editableField(event.target);
+      if (field) ensureField(field).inputs++;
+    } catch (e) {}
+  }
+
+  function startFormAnalyzer() {
+    try {
+      scanFormFields();
+      document.addEventListener('keydown', onFormKeyDown, true);
+      document.addEventListener('keyup', onFormKeyUp, true);
+      document.addEventListener('input', onFormInput, true);
+      if (typeof window.MutationObserver === 'function') {
+        var observer = new window.MutationObserver(function (mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var relevant = false;
+            try {
+              var target = mutations[i].target;
+              var el = target && target.nodeType === 1 ? target :
+                (target && target.parentElement);
+              if (el) {
+                var tag = (el.tagName || '').toLowerCase();
+                if (tag === 'form' || tag === 'input' || tag === 'textarea' ||
+                    tag === 'select' || tag === 'label' || tag === 'fieldset') {
+                  relevant = true;
+                } else if (el.closest && el.closest('form')) {
+                  relevant = true;
+                }
+              }
+            } catch (e) {}
+            if (relevant) formState.domManipulations++;
+          }
+        });
+        var root = document.documentElement || document.body;
+        if (root) {
+          observer.observe(root, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['value', 'disabled', 'readonly', 'type']
+          });
+        }
+      }
+    } catch (e) {}
+  }
+
+  function analyzeForm() {
+    scanFormFields();
+    var filled = 0;
+    var suspicious = [];
+    var domRatio = formState.keydowns > 0 ?
+      formState.domManipulations / formState.keydowns :
+      (formState.domManipulations > 0 ? 999 : 0);
+    var highDom = formState.domManipulations >= 10 && domRatio >= 5;
+    var keyRatio = formState.keyups > 0 ?
+      formState.keydowns / formState.keyups : (formState.keydowns > 0 ? formState.keydowns : 0);
+    var abnormalKeys = formState.keydowns > 0 &&
+      (formState.keyups === 0 || keyRatio > 1.5 || keyRatio < 0.67);
+    for (var i = 0; i < formState.order.length && suspicious.length < 60; i++) {
+      var field = formState.fields[formState.order[i]];
+      if (!field) continue;
+      var length = fieldContentLength(field.element);
+      if (length <= 0) continue;
+      filled++;
+      if (field.keydowns === 0) {
+        suspicious.push({
+          id: field.id, reason: 'content_without_keyboard',
+          contentLength: length, confidence: 0.9
+        });
+      }
+      if (highDom) {
+        suspicious.push({
+          id: field.id, reason: 'high_dom_manipulation_ratio',
+          contentLength: length, confidence: 0.75
+        });
+      }
+      if (abnormalKeys) {
+        suspicious.push({
+          id: field.id, reason: 'abnormal_keydown_keyup_ratio',
+          contentLength: length, confidence: 0.8
+        });
+      }
+    }
+    var formAnalysis = {
+      suspiciousFields: suspicious.slice(0, 20),
+      totalFields: formState.order.length,
+      filledFields: filled,
+      totalDomManipulations: formState.domManipulations,
+      keydowns: formState.keydowns,
+      keyups: formState.keyups,
+      domManipulationRatio: Math.round(domRatio * 100) / 100,
+      keydownKeyupRatio: Math.round(keyRatio * 100) / 100
+    };
+    signals.behavior.formAnalysis = formAnalysis;
+    return formAnalysis;
+  }
+
+  function formAnalysisScore(formAnalysis) {
+    if (!formAnalysis) return 0;
+    var score = 0;
+    var fields = formAnalysis.suspiciousFields || [];
+    for (var i = 0; i < fields.length && i < 64; i++) {
+      var reason = fields[i] && fields[i].reason;
+      if (reason === 'content_without_keyboard') score += 40;
+      else if (reason === 'high_dom_manipulation_ratio') score += 25;
+      else if (reason === 'abnormal_keydown_keyup_ratio') score += 15;
+    }
+    if (Number(formAnalysis.totalDomManipulations) >= 3) score += 20;
+    return Math.min(100, score);
+  }
+
+  function hasDiagnosticFlag(flags) {
+    for (var i = 0; i < flags.length; i++) {
+      if (flags[i] === 'wrapped_fetch' || flags[i] === 'wrapped_xhr' ||
+          flags[i] === 'modified_mutation_observer' || flags[i] === 'ai_context_menu' ||
+          flags[i] === 'mutation_observer_modified') return true;
+    }
+    return false;
   }
 
   function analyzeScroll(mobile) {
@@ -923,12 +1422,17 @@
     analyzeScroll(mobile);
     analyzeExtensionClicks();
     checkHoneypots(behaviorFlags);
+    var formAnalysis = analyzeForm();
+    var formScore = formAnalysisScore(formAnalysis);
+    var clickAnalysis = clickAnalysisSummary();
     signals.behavior = {
       mouseMoves: behavior.mouseMoves.length,
       clicks: behavior.clicks.length,
       scrolls: behavior.scrolls.length,
       keyEvents: behavior.keyCount,
-      extensionClicks: behavior.extensionClicks
+      extensionClicks: behavior.extensionClicks,
+      clickAnalysis: clickAnalysis,
+      formAnalysis: formAnalysis
     };
     signals.fingerprint = hashString([
       signals.fingerprints.canvas || '',
@@ -937,7 +1441,8 @@
       environmentFingerprint()
     ].join('|'));
     var flags = mergedFlagList();
-    if (!phase2Sent && scoreFlags(flags) >= BEHAVIORAL_THRESHOLD) {
+    var totalScore = Math.min(100, scoreFlags(flags) + formScore);
+    if (!phase2Sent && (totalScore >= BEHAVIORAL_THRESHOLD || hasDiagnosticFlag(flags))) {
       phase2Sent = true;
       sendDetection('behavioral', flags);
     }
@@ -974,6 +1479,7 @@
       collectCdp();
       checkChromeObject();
       collectIframe();
+      collectAgentMarks();
       collectExtensions();
       observeWrappedApis();
       observeBrowserType();
@@ -983,7 +1489,7 @@
       try {
         var flags = flagList(immediateFlags);
         var score = scoreFlags(flags);
-        if (!phase1Sent && score >= INITIAL_THRESHOLD) {
+        if (!phase1Sent && (score >= INITIAL_THRESHOLD || hasDiagnosticFlag(flags))) {
           phase1Sent = true;
           sendDetection('initial', flags);
         } else if (score < INITIAL_THRESHOLD) {
@@ -1000,6 +1506,7 @@
       document.addEventListener('click', onClick, true);
       document.addEventListener('keydown', onKeyDown, true);
       window.addEventListener('scroll', onScroll, { passive: true });
+      startFormAnalyzer();
       runInitialChecks();
       window.setTimeout(function () { runBehavioral(false); }, BEHAVIOR_DELAY_MS);
       window.addEventListener('pagehide', function () { runBehavioral(true); });

@@ -22,6 +22,7 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/verified-agents/keys` | Trusted agent keys and key import |
 | `/admin/edge` | Edge sensor summary, settings, and recent requests |
 | `/admin/bot` | Bot detection summary, detections, and heartbeats |
+| `/admin/ai-detections` | AI scrapers, browser plugins, agents, vision AI, LLM referrals, traffic compare, and AI detections |
 | `/admin/settings/custom-domains` | Custom domains and DNS records |
 | `/admin/settings/api-keys` | API keys and scope selection |
 | `/admin/settings/properties` | Properties |
@@ -60,6 +61,7 @@ The overview page reads the existing admin endpoints and shows:
   a link to impersonation detections.
 - Edge sensor requests, blocks, would-block decisions, and impersonations.
 - Bot detection counts, last heartbeat, and AI platform referral counts.
+- Links to bot detection and AI detections pages.
 - The top five decoys by recorded accesses.
 
 ## Decoys
@@ -181,6 +183,38 @@ The Bot detection page shows detections in the last 24 hours and 7 days, total
 detections, heartbeat counts, last heartbeat time, AI platform referral counts,
 the latest 100 detections, and the latest 100 heartbeats. The Signals dialog
 shows the stored signals object for one detection.
+
+## AI detections
+
+The AI detections page at `/admin/ai-detections` has tabs for Overview, AI
+scrapers, Browser plugins, AI agents, Vision AI, LLM referrals, Traffic
+compare, and Detections. The current tab and period (`24h`, `7d`, `30d`, or
+`90d`) stay in the URL query string.
+
+- **Overview** shows the seven AI detection categories with counts, methods,
+  and examples, plus AI crawls, referral counts, likely estimates, and the
+  crawl-to-referral ratio.
+- **AI scrapers** shows the registry with base score, confidence, User-Agent
+  pattern, observed requests, proven/unproven/forged counts, and top crawled
+  pages.
+- **Browser plugins** shows plugin flags with points and detections, diagnostic
+  observations for wrapped fetch and wrapped XHR, legacy aliases, and detection
+  methods.
+- **AI agents** lists supported named agent marks, detections by agent, no-point
+  tools, and recent named-agent detections.
+- **Vision AI** shows ghost click, instant click, no pre-movement, and form
+  analysis counts, suspicious field reasons, recent detections, and the score
+  weights.
+- **LLM referrals** shows counted referrals and likely estimates separately,
+  platforms, per-day counts, top landing pages, and tracked domains.
+- **Traffic compare** shows AI crawls, referral visits, crawl-to-referral
+  ratio, and per-operator rows with likely estimates separate from totals.
+- **Detections** filters by source, automation, AI scraper name, agent, and
+  agent impersonation. **Details** opens `score_components`, `metadata`, and
+  `signals`.
+
+See [AI detections](ai-detections.md) for flags, scores, fields, and API
+filters.
 
 ## Custom domains
 
