@@ -79,11 +79,19 @@ Actions:
   `is_active`. Resuming an expired or limit-reached decoy asks for confirmation
   first because resuming clears the listed limits.
 - **Edit** opens the decoy dialog with current values.
+- **Endpoint metrics** (endpoint decoys only) opens the metrics dialog for that
+  decoy.
 - **Activity details** opens a dialog with the activity fields, including
   delivery coverage, delivery reporter IDs, rejection tallies, producer lower
   bounds, and access breakdowns.
 - **View detections** opens `/admin/detections?decoy_id=<id>`.
 - **Delete** asks for confirmation and calls `DELETE /api/v1/admin/decoys/:id`.
+
+The page header also has an **Endpoint metrics** button. Its dialog reads
+`GET /api/v1/admin/endpoint-metrics` for all endpoint decoys or one selected
+endpoint decoy over 7, 30, or 90 days. It shows request volume, unique IPs,
+attacks detected, attack type distribution, and HTTP method usage. Test and
+owner visits are excluded.
 
 The **Create decoy** dialog has:
 
@@ -109,7 +117,8 @@ request. Server errors show inside the dialog.
 The Detections page lists records from `GET /api/v1/admin/decoy-detections`
 with filters for source (link decoy, endpoint decoy, API sensor reports), kind
 (access, test, owner, sensor), minimum unified score, and an optional
-`decoy_id` link from the Decoys page.
+`decoy_id` link from the Decoys page. Choose Kind: Test, or keep All kinds, to
+see setup-check test detections.
 
 The list shows time, source, decoy, kind, method, path with signature chips,
 hashed client with truncated user agent, unified score, and threat category.
@@ -123,6 +132,9 @@ hashed client with truncated user agent, unified score, and threat category.
 - MITRE ATT&CK tactic, confidence, and techniques.
 - Stored request body (first 10 KB, valid UTF-8, control bytes replaced).
 - Detection metadata as formatted JSON.
+- **Actor history** loaded from `GET /api/v1/admin/decoy-detections/:id/context`:
+  non-test detection count, first and last seen time, decoys, sources, methods,
+  attack types, and the latest ten detections for the same keyed IP hash.
 
 ## Verified agents
 

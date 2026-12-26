@@ -5,6 +5,15 @@ headers, and captured request bodies, scan captured bodies for attack patterns,
 and return a configurable fake response. They use the same `decoys` table and
 admin API as honeypot link decoys.
 
+| Feature | Honeypot link | Endpoint decoy |
+|---|---|---|
+| HTTP methods | Any | Any, or only GET, POST, PUT, DELETE, PATCH |
+| Body capture | No | Optional (POST, PUT, DELETE, PATCH) |
+| Attack signatures | None | SQL injection, command injection, XSS, path traversal, mass assignment, XXE, serialized objects |
+| Expected Content-Type | Not used | Recorded with the decoy |
+| Detection metrics | Access counts | Request volume, unique IPs, attack types, HTTP methods |
+| Best for | Crawlers and scanners | API attacks and vulnerability probing |
+
 ## Create and update
 
 Create with `POST /api/v1/admin/decoys`. Endpoint-specific fields:
@@ -62,10 +71,10 @@ list by type; `type=link` and `type=all` are the other values.
 - Paused, expired, and limit-reached endpoint decoys return 404 and record no
   detection, like link decoys.
 
-`expected_content_type` does not reject mismatched requests. It tells the
-signature scanner which body rules apply: JSON-only checks run only when the
-request `Content-Type` contains `json`, and XML-only checks run only when it
-contains `xml`.
+`expected_content_type` does not reject mismatched requests. It is stored with
+the decoy and shown in the console. It tells the signature scanner which body
+rules apply: the mass-assignment rule runs only when the request `Content-Type`
+contains `application/json`, and the XXE rule runs only when it contains `xml`.
 
 ## Responses
 
@@ -81,6 +90,34 @@ The `trigger_action` values work as for link decoys:
 ```
 
 `timestamp` is the current Unix time in seconds.
+
+## Verify a setup check
+
+1. Create an endpoint decoy with `trigger_action: "log"` at a path your app does
+   not use, for example `/api/v1/admin/users`.
+2. Send a harmless request with an allowed method and a reserved test
+   User-Agent. The User-Agent must start with `WebDecoy-Test/` or `Klyro-Test/`.
+
+   ```bash
+   curl -A "WebDecoy-Test/1.0 (setup check)" \
+     -X POST "https://abc123.d.klyro.example/api/v1/admin/users" \
+     -H "Content-Type: application/json" \
+     -d '{"ping":"setup-check"}'
+   ```
+
+   An admin session can also mark a test request with
+   `Authorization: Bearer <admin session>` and `X-Klyro-Decoy-Test: 1`.
+3. The request answers with the decoy action and records a detection with
+   `kind: "test"`.
+4. Open the admin console at `/admin/detections` and set **Kind** to **Test**, or
+   keep **All kinds**. The API also takes `kind=test`; pass
+   `include_tests=false` to hide test records.
+5. Match the method, path, and `created_at` time with the request you sent.
+
+Test detections are excluded from recorded accesses, click limit counts,
+endpoint metrics, and automation reads that do not set `include_tests=true`.
+The reserved User-Agent is public, so a test request still appears as a Test
+record in the detection list.
 
 ## Body capture
 
@@ -107,18 +144,19 @@ When capture runs:
 
 | Signature | Points | Patterns (matched against a lowercased body) |
 |---|---|---|
-| `sql_injection` | 50 | `' or '1'='1`, `' or 1=1`, `union select`, `; drop `, `waitfor delay`, `sleep(5)`, `xp_cmdshell`, `'; drop` |
-| `command_injection` | 60 | `; whoami`, `| cat `, `$(uname`, `/bin/bash`, `bash -c`, `cmd.exe`, `powershell `, standalone `id` (whole body or after `;`, `&`, `|`, `$(`, or newline) |
-| `xss` | 40 | `<script`, `javascript:`, `onerror=`, `onload=`, or `<iframe` with `srcdoc` |
-| `path_traversal` | 50 | `../`, `..\`, `%2e%2e%2f`, `/etc/passwd`, `c:\windows` |
-| `mass_assignment` | 45 | JSON body only: `"role":"admin"`, `"isadmin":true`, `"is_admin":true`, or `"permissions":` after whitespace is removed |
-| `xxe` | 55 | XML body only: `<!DOCTYPE` with `<!ENTITY`, or `SYSTEM` with `file:` or `http:` |
+| `sql_injection` | 50 | Quoted OR/AND tautology such as `' or '1'='1`, `' AND '1'='1`, `" or "1"="1"`; `UNION SELECT`, `UNION ALL SELECT`, `SELECT ... FROM`, `DROP TABLE`, `DROP DATABASE`, `INSERT INTO`, `DELETE FROM`; stacked `; DROP`, `; TRUNCATE`, `; DELETE FROM`; time-based `WAITFOR DELAY`, `SLEEP(`, `BENCHMARK(`; trailing comment `'--` or `"--`; inline `/* ... */`; SQL Server procedures `xp_cmdshell`, `sp_executesql` |
+| `command_injection` | 60 | Command chaining, pipe, backtick, or subshell (`;`, `|`, `&&`, `$(`, `` ` ``) with `cat`, `ls`, `id`, `whoami`, `pwd`, or `uname`; standalone `id`; `bash -c`, `sh -c`, `/bin/bash`, `/bin/sh`, `cmd.exe`, `powershell `; `; curl `, `| curl `, `; wget `, `| wget `; template expression `${...}`; `eval(` |
+| `xss` | 40 | `<script`, `<iframe`, `javascript:`, `data:text/html`; `<img` with `onerror`, `<svg` with `onload`; event handlers `onerror=`, `onload=`, `onclick=`, `onmouseover=`, `onfocus=`; CSS `expression(` |
+| `path_traversal` | 50 | `../`, `..\`, `%2e%2e%2f`, `%2e%2e%5c`, double encoding `%252e%252e%252f` and `%252e%252e%255c`, overlong `..%c0%af` and `..%c1%9c`, `/etc/passwd`, `/etc/shadow`, `c:\windows`, `c:\boot.ini` |
+| `mass_assignment` | 45 | `application/json` body only, after whitespace is removed: `"role":"admin"`, `"isadmin":true`, `"is_admin":true`, `"admin":true`, `"permissions":`, `"user_type":"administrator"`, `"privilege":`, or `"access_level":` |
+| `xxe` | 55 | `xml` body only: `<!DOCTYPE` with `<!ENTITY`, or `SYSTEM` with `file:` or `http:` |
 | `php_serialization` | 60 | `O:` together with `:{` |
 | `java_serialization` | 60 | Body starts with `rO0AB` after optional leading whitespace |
 
-These checks are lightweight heuristics for decoys, not a web application
-firewall. They can miss obfuscated payloads and can match text in harmless
-bodies.
+Query strings, headers, and cookies are not scanned. Each signature type is
+reported once per request, however many of its patterns match. These checks are
+lightweight heuristics for decoys, not a web application firewall. They can miss
+obfuscated payloads and can match text in harmless bodies.
 
 ## Scoring and category
 
@@ -178,10 +216,118 @@ addition to the link detection fields:
 - `property_id`: the decoy property at detection time, or `null`.
 
 `GET /api/v1/admin/decoy-detections` and
-`GET /api/v1/admin/decoys/:id/detections` accept `source` and `min_score`
-(0-100) in addition to `decoy_id`, `kind`, `page`, and `page_size`. `kind`
-accepts `access`, `test`, `owner`, and `sensor`. A 405 rejection records no
-detection and does not count as an access.
+`GET /api/v1/admin/decoys/:id/detections` accept `source`, `min_score` (0-100),
+and `include_tests` in addition to `decoy_id`, `kind`, `page`, and `page_size`.
+`kind` accepts `access`, `test`, `owner`, and `sensor`. Admin lists include test
+detections by default; `include_tests=false` hides them unless `kind=test` is
+also set. A 405 rejection records no detection and does not count as an access.
 
 `GET /api/v1/detections` and `GET /api/automation/v1/detections` expose the same
 detection objects to scoped API keys; see [API keys](api-keys.md).
+
+## Endpoint metrics
+
+`GET /api/v1/admin/endpoint-metrics` returns endpoint detection metrics for an
+admin session. Query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `decoy_id` | Optional positive decoy ID. Unknown IDs return 404. |
+| `property_id` | Optional positive property ID. Unknown IDs return 400. |
+| `days` | Whole number from 1 to 90. Default 30. |
+
+The response covers records with `source: "endpoint"` and `kind: "access"` in
+the period. Test and owner visits are excluded.
+
+```json
+{
+  "decoy_id": 3,
+  "property_id": null,
+  "days": 30,
+  "since": "2026-11-26T08:00:00.000Z",
+  "until": "2026-12-26T08:00:00.000Z",
+  "source": "endpoint",
+  "request_volume": 12,
+  "unique_ips": 5,
+  "attacks_detected": 4,
+  "attack_type_distribution": [
+    {"attack_type": "sql_injection", "count": 3},
+    {"attack_type": "xss", "count": 1}
+  ],
+  "http_method_usage": [
+    {"method": "POST", "count": 8},
+    {"method": "GET", "count": 4}
+  ],
+  "volume_by_day": [
+    {"day": "2026-12-26", "count": 12}
+  ]
+}
+```
+
+- `request_volume` is the number of matching detections.
+- `unique_ips` counts distinct non-empty keyed `ip_hash` values.
+- `attacks_detected` counts detections with at least one matched signature.
+- `attack_type_distribution` counts each signature once per detection and is
+  sorted by count, then name. `http_method_usage` uses the same order.
+- `volume_by_day` is ordered by UTC day.
+
+In the console, open **Decoys → Endpoint metrics** or choose **Endpoint
+metrics** from the Actions menu of an endpoint decoy. The dialog shows request
+volume, unique IPs, attacks detected, attack type distribution, and HTTP method
+usage for 7, 30, or 90 days.
+
+## Actor history
+
+`GET /api/v1/admin/decoy-detections/:id/context` returns the activity for one
+detection's keyed client address (`ip_hash`):
+
+```json
+{
+  "detection_id": 42,
+  "ip_hash": "...",
+  "actor": {
+    "detections": 12,
+    "first_seen_at": "2026-12-20T10:00:00.000Z",
+    "last_seen_at": "2026-12-26T08:00:00.000Z",
+    "decoys": [{"decoy_id": 3, "decoy_name": "Admin API Honeypot", "count": 9}],
+    "sources": [{"source": "endpoint", "count": 9}],
+    "methods": [{"method": "POST", "count": 7}],
+    "attack_type_distribution": [{"attack_type": "sql_injection", "count": 3}],
+    "recent": [
+      {"id": 42, "created_at": "2026-12-26T08:00:00.000Z", "decoy_id": 3,
+       "decoy_name": "Admin API Honeypot", "source": "endpoint", "kind": "access",
+       "method": "POST", "path": "/api/v1/admin/users", "unified_score": 70,
+       "threat_category": "attacker", "attack_signatures": ["sql_injection"]}
+    ]
+  }
+}
+```
+
+`actor` is `null` when the client address has no non-test detections. Test
+detections are excluded from every count and from `recent`. `recent` holds at
+most 10 detections, newest first. The detection detail dialog in the admin
+console loads this history automatically.
+
+## Placement ideas and use cases
+
+Common target paths for endpoint decoys include `/api/auth/login`,
+`/api/token`, `/oauth/token`, `/api/admin/*`, `/api/v1/admin/*`,
+`/api/users/export`, `/graphql`, `/api/debug/vars`, `/api/config`, `/.env`,
+`/api/internal/config`, `/api/upload`, `/api/files`, `/api/query`, and
+`/api/orders/bulk-delete`.
+
+- **Mirror real endpoints:** use your API naming style and pick a nearby unused
+  path, such as `/api/v1/admin/users` when your app has `/api/v1/users`.
+- **Known vulnerability targets:** deploy decoys at paths scanners probe, such
+  as `/.env`, `/graphql`, `/api/debug/vars`, and `/api/admin/sql`.
+- **Undocumented internal APIs:** use names that look like internal admin or
+  audit routes that are absent from your public API documentation.
+- **Credential stuffing detection:** place an endpoint decoy at a fake login or
+  token route and review the method, timing, and actor history of its probes.
+- **Injection capture:** enable body capture on routes such as
+  `/api/internal/query` to record which signatures matched.
+- **API enumeration detection:** place decoys on admin, data, and export paths
+  and use the request details and metrics to investigate reconnaissance.
+- **Response realism:** with the `poison` action, serve a realistic fake JSON
+  response that keeps a probing client engaged, for example a fake user list or
+  an authentication-required error.

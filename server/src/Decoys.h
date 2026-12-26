@@ -47,6 +47,8 @@ ApiResult Delete(Database& db, std::int64_t id);
 
 ApiResult ListDetections(Database& db, const httplib::Request& request, bool scopedToDecoy,
                          std::int64_t decoyId);
+ApiResult EndpointMetrics(Database& db, const httplib::Request& request);
+ApiResult DetectionContext(Database& db, std::int64_t detectionId);
 
 ApiResult ListDomains(Database& db, const httplib::Request& request, const Runtime& runtime);
 ApiResult CreateDomain(Database& db, const nlohmann::json& body, const Runtime& runtime);

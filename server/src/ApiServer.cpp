@@ -721,7 +721,9 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                  {"keys", "/api/v1/admin/verified-agents/keys"}}},
             {"decoys", {{"list", "/api/v1/admin/decoys"},
                         {"create", "/api/v1/admin/decoys"},
-                        {"detections", "/api/v1/admin/decoy-detections"}}},
+                        {"detections", "/api/v1/admin/decoy-detections"},
+                        {"detectionContext", "/api/v1/admin/decoy-detections/:id/context"},
+                        {"metrics", "/api/v1/admin/endpoint-metrics"}}},
             {"decoyDomains", {{"list", "/api/v1/admin/decoy-domains"},
                               {"create", "/api/v1/admin/decoy-domains"},
                               {"verify", "/api/v1/admin/decoy-domains/:id/verify"}}},
@@ -2986,6 +2988,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
     }
 
     if (path.rfind("/api/v1/admin/decoy", 0) == 0 ||
+        path == "/api/v1/admin/endpoint-metrics" ||
         path.rfind("/api/v1/admin/properties", 0) == 0 ||
         path.rfind("/api/v1/admin/api-keys", 0) == 0)
     {
@@ -3048,6 +3051,24 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                      Decoys::ParseId(rest.substr(0, slash), decoyId))
             {
                 send(Decoys::ListDetections(db, request, true, decoyId));
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/endpoint-metrics" && method == "GET")
+        {
+            send(Decoys::EndpointMetrics(db, request));
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoy-detections/", 0) == 0 && method == "GET")
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoy-detections/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t detectionId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/context" &&
+                Decoys::ParseId(rest.substr(0, slash), detectionId))
+            {
+                send(Decoys::DetectionContext(db, detectionId));
                 return;
             }
         }

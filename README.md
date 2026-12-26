@@ -233,6 +233,7 @@ release branch with pull requests and the validation check.
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
 | Admin console | `GET /admin`, `GET /admin/*` (static admin console; signs in through the session API) |
 | Decoys (links and endpoints) | `GET/POST /api/v1/admin/decoys`, `GET/PATCH/DELETE /api/v1/admin/decoys/:id`, `GET /api/v1/admin/decoys/:id/detections`, `GET /api/v1/admin/decoy-detections` |
+| Endpoint metrics and actor history | `GET /api/v1/admin/endpoint-metrics`, `GET /api/v1/admin/decoy-detections/:id/context` |
 | Decoy hosting and measurement | `GET/POST /api/v1/admin/decoy-domains`, `POST /api/v1/admin/decoy-domains/:id/verify`, `DELETE /api/v1/admin/decoy-domains/:id`, `GET/POST /api/v1/admin/properties`, `GET/POST /api/v1/admin/api-keys`, `DELETE /api/v1/admin/api-keys/:id`, `POST /api/v1/decoy-deliveries` |
 | Key: custom domains | `GET/POST /api/v1/domains`, `POST /api/v1/domains/:id/verify`, `DELETE /api/v1/domains/:id` (`domains:read`, `domains:write`) |
 | Key: detections | `GET /api/v1/detections` (`detections:read`), `POST /api/v1/detect` (`detections:write`), `GET/POST /api/v1/auth/validate-key` |
@@ -624,18 +625,19 @@ otherwise.
 
 | Signature | Points | Rule |
 |---|---|---|
-| `sql_injection` | 50 | SQL fragments such as `' or '1'='1`, `union select`, `; drop `, `waitfor delay`, `xp_cmdshell` |
-| `command_injection` | 60 | Command fragments such as `; whoami`, `| cat `, `$(uname`, `/bin/bash`, `bash -c`, standalone `id` |
-| `xss` | 40 | `<script`, `javascript:`, `onerror=`, `onload=`, or `<iframe` with `srcdoc` |
-| `path_traversal` | 50 | `../`, `..\`, `%2e%2e%2f`, `/etc/passwd`, `c:\windows` |
-| `mass_assignment` | 45 | JSON bodies only: `"role":"admin"`, `"isadmin":true`, `"is_admin":true`, or `"permissions":` |
-| `xxe` | 55 | XML bodies only: `<!DOCTYPE` with `<!ENTITY`, or `SYSTEM` with `file:` or `http:` |
+| `sql_injection` | 50 | Tautologies such as `' or '1'='1` and `' AND '1'='1`, `UNION SELECT`, `UNION ALL SELECT`, `SELECT ... FROM`, `DROP TABLE`, `DROP DATABASE`, `INSERT INTO`, `DELETE FROM`, stacked `; DROP`, `; TRUNCATE`, time-based `WAITFOR DELAY`, `SLEEP(`, `BENCHMARK(`, trailing `'--`, inline `/* ... */`, `xp_cmdshell`, `sp_executesql` |
+| `command_injection` | 60 | Command chaining, pipe, backtick, or subshell (`;`, `|`, `&&`, `$(`, backticks) with `cat`, `ls`, `id`, `whoami`, `pwd`, or `uname`; standalone `id`; `bash -c`, `sh -c`, `/bin/bash`, `/bin/sh`, `cmd.exe`, `powershell `; `; curl `, `| curl `, `; wget `, `| wget `; `${...}`; `eval(` |
+| `xss` | 40 | `<script`, `<iframe`, `javascript:`, `data:text/html`, `<img` with `onerror`, `<svg` with `onload`, `onerror=`, `onload=`, `onclick=`, `onmouseover=`, `onfocus=`, `expression(` |
+| `path_traversal` | 50 | `../`, `..\`, `%2e%2e%2f`, `%2e%2e%5c`, double encoding `%252e%252e%252f` and `%252e%252e%255c`, overlong `..%c0%af` and `..%c1%9c`, `/etc/passwd`, `/etc/shadow`, `c:\windows`, `c:\boot.ini` |
+| `mass_assignment` | 45 | `application/json` bodies only, with whitespace removed: `"role":"admin"`, `"isadmin":true`, `"is_admin":true`, `"admin":true`, `"permissions":`, `"user_type":"administrator"`, `"privilege":`, `"access_level":` |
+| `xxe` | 55 | `xml` bodies only: `<!DOCTYPE` with `<!ENTITY`, or `SYSTEM` with `file:` or `http:` |
 | `php_serialization` | 60 | `O:` together with `:{` |
 | `java_serialization` | 60 | Body starts with `rO0AB` after optional whitespace |
 
-`expected_content_type` does not reject mismatched requests. The JSON rule runs
-only when the request Content-Type contains `json`; the XML rule runs only when
-it contains `xml`.
+Query strings, headers, and cookies are not scanned. Each signature type is
+reported once per request. `expected_content_type` does not reject mismatched
+requests. The mass-assignment rule runs only when the request Content-Type
+contains `application/json`; the XXE rule runs only when it contains `xml`.
 
 `attack_signature_score` is the highest matched weight plus 20 for each extra
 matched signature, capped at 100. `unified_score` is
@@ -649,8 +651,26 @@ Credential Access (`TA0006`); `debug`, `config`, `health`, `status`, `info`,
 `download`, `files`, `sql`, `query`, or `users` map to Collection (`TA0009`);
 other paths default to Reconnaissance. The admin rule wins when several tokens
 appear. See [Endpoint decoys](docs/endpoint-decoys.md) for the full signature
-list, technique IDs, and detection examples. Signature checks are lightweight
-decoy heuristics, not a web application firewall.
+list, technique IDs, placement ideas, and detection examples. Signature checks
+are lightweight decoy heuristics, not a web application firewall.
+
+To verify an endpoint decoy, send an allowed method to its URL with a reserved
+test User-Agent that starts with `WebDecoy-Test/` or `Klyro-Test/`. Klyro
+records the request with `kind: "test"` and excludes it from recorded accesses,
+the click limit, endpoint metrics, and default automation reads. Admin requests
+can also use an admin session Bearer token with `X-Klyro-Decoy-Test: 1`. Open
+`/admin/detections` and choose Kind: Test (or All kinds) to see the test record;
+the admin detection list accepts `include_tests=false` to hide test records.
+
+Admin-only endpoint metrics are at `GET /api/v1/admin/endpoint-metrics` with
+optional `decoy_id`, `property_id`, and `days` (1-90, default 30). It returns
+`request_volume`, `unique_ips`, `attacks_detected`, `attack_type_distribution`,
+`http_method_usage`, and `volume_by_day` over endpoint access detections;
+tests and owner visits are excluded. `GET /api/v1/admin/decoy-detections/:id/context`
+returns the actor history for a detection's keyed IP hash: counts, first and
+last seen time, decoys, sources, methods, attack types, and up to ten recent
+detections. The admin console shows endpoint metrics from the Decoys page and
+actor history in each detection dialog.
 
 Custom domains are managed with `GET/POST /api/v1/admin/decoy-domains`. A new
 domain starts `pending` with `dns_records`: the A/CNAME record to the target

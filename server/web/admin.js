@@ -581,7 +581,7 @@
       search: (params.get("search") || "").slice(0, 64),
     };
     view.innerHTML = pageHead("Decoys", "Design links and API endpoints that catch scanners, bots, and attackers. Shared decoys use Klyro subdomains; custom domains answer only on verified hosts.",
-      `<button type="button" class="btn btn-primary" id="new-decoy">Create decoy</button><button type="button" class="btn btn-ghost" id="refresh-decoys">Refresh</button>`) + `
+      `<button type="button" class="btn btn-primary" id="new-decoy">Create decoy</button><button type="button" class="btn btn-ghost" id="open-endpoint-metrics">Endpoint metrics</button><button type="button" class="btn btn-ghost" id="refresh-decoys">Refresh</button>`) + `
       <form class="toolbar" id="decoy-filters" role="search" aria-label="Filter decoys">
         <div class="field"><label for="df-search">Search short code</label><input id="df-search" name="search" type="search" maxlength="64" placeholder="e.g. 55f14d" value="${esc(filters.search)}"></div>
         <div class="field narrow"><label for="df-status">Status</label><select id="df-status" name="status">${options([["all", "All statuses"], ["active", "Active"], ["inactive", "Inactive"]], filters.status)}</select></div>
@@ -680,6 +680,7 @@
             <button type="button" data-decoy-action="copy" data-id="${item.id}">Copy URL</button>
             <button type="button" data-decoy-action="toggle" data-id="${item.id}">${item.state === "live" ? "Pause" : "Resume"}</button>
             <button type="button" data-decoy-action="edit" data-id="${item.id}">Edit</button>
+            ${isEndpoint ? `<button type="button" data-decoy-action="metrics" data-id="${item.id}">Endpoint metrics</button>` : ""}
             <button type="button" data-decoy-action="details" data-id="${item.id}">Activity details</button>
             <button type="button" data-decoy-action="detections" data-id="${item.id}">View detections</button>
             <button type="button" class="danger" data-decoy-action="delete" data-id="${item.id}">Delete</button>
@@ -710,6 +711,8 @@
             navigate("/admin/detections?decoy_id=" + item.id);
           } else if (action === "details") {
             openDecoyDetailsDialog(item);
+          } else if (action === "metrics") {
+            await openEndpointMetricsDialog(item);
           } else if (action === "edit") {
             const catalog = await loadCatalog();
             openDecoyDialog({
@@ -748,6 +751,75 @@
           notify(error.message || "Action failed.", "error");
         }
       }));
+    }
+
+    async function openEndpointMetricsDialog(preselected) {
+      let decoys = [];
+      try {
+        const data = await api("/api/v1/admin/decoys?type=endpoint&page_size=100");
+        decoys = Array.isArray(data.items) ? data.items : [];
+      } catch (error) {
+        decoys = [];
+      }
+      const selectedId = preselected ? String(preselected.id) : "";
+      const body = `
+        <div class="field-row">
+          <div class="field"><label for="em-decoy">Endpoint decoy</label><select id="em-decoy"><option value="">All endpoint decoys</option>${decoys.map((item) => `<option value="${esc(item.id)}" ${String(item.id) === selectedId ? "selected" : ""}>${esc(item.name)} (#${esc(item.id)})</option>`).join("")}</select></div>
+          <div class="field narrow"><label for="em-days">Period</label><select id="em-days">${options([["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]], "30")}</select></div>
+        </div>
+        <div id="em-results" aria-live="polite"><div class="empty">Loading endpoint metrics…</div></div>`;
+      openDialog({
+        title: "Endpoint metrics",
+        wide: true,
+        body,
+        onOpen(dialog) {
+          const decoySelect = $("#em-decoy", dialog);
+          const daysSelect = $("#em-days", dialog);
+          const results = $("#em-results", dialog);
+          async function loadMetrics() {
+            results.innerHTML = `<div class="empty">Loading endpoint metrics…</div>`;
+            const qs = new URLSearchParams();
+            qs.set("days", daysSelect.value);
+            if (decoySelect.value) qs.set("decoy_id", decoySelect.value);
+            try {
+              const data = await api("/api/v1/admin/endpoint-metrics?" + qs.toString());
+              if (!results.isConnected) return;
+              const attackRows = (Array.isArray(data.attack_type_distribution) ? data.attack_type_distribution : []).map((item) => ({
+                type: `<span class="chip">${esc(item.attack_type)}</span>`,
+                count: fmtNumber(item.count),
+              }));
+              const methodRows = (Array.isArray(data.http_method_usage) ? data.http_method_usage : []).map((item) => ({
+                method: `<code>${esc(item.method)}</code>`,
+                count: fmtNumber(item.count),
+              }));
+              results.innerHTML = `
+                <div class="tiles">
+                  ${tile("Request volume", fmtNumber(data.request_volume), "Recorded access requests")}
+                  ${tile("Unique IPs", fmtNumber(data.unique_ips), "Keyed client addresses")}
+                  ${tile("Attacks detected", fmtNumber(data.attacks_detected), "Requests with matched signatures")}
+                </div>
+                <div class="grid-2">
+                  <section class="card" aria-labelledby="em-attacks-title">
+                    <h2 id="em-attacks-title">Attack type distribution</h2>
+                    ${tableHtml([{ key: "type", label: "Attack type" }, { key: "count", label: "Detections", num: true }], attackRows, "Attack type distribution", "No attack signatures matched in this period.")}
+                  </section>
+                  <section class="card" aria-labelledby="em-methods-title">
+                    <h2 id="em-methods-title">HTTP method usage</h2>
+                    ${tableHtml([{ key: "method", label: "Method" }, { key: "count", label: "Requests", num: true }], methodRows, "HTTP method usage", "No endpoint requests in this period.")}
+                  </section>
+                </div>
+                <p class="muted small" style="margin:0">Period: ${esc(String(data.days))} days · ${esc(data.since)} to ${esc(data.until)}. Tests and owner visits are excluded.</p>`;
+            } catch (error) {
+              if (results.isConnected) {
+                results.innerHTML = `<div class="banner banner-danger" role="alert">${esc(error.message || "Could not load endpoint metrics.")}</div>`;
+              }
+            }
+          }
+          decoySelect.addEventListener("change", loadMetrics);
+          daysSelect.addEventListener("change", loadMetrics);
+          loadMetrics();
+        },
+      });
     }
 
     function openDecoyDetailsDialog(decoy) {
@@ -982,6 +1054,7 @@
       load();
     });
     $("#refresh-decoys", view)?.addEventListener("click", () => load());
+    $("#open-endpoint-metrics", view)?.addEventListener("click", () => { openEndpointMetricsDialog(null); });
     $("#new-decoy", view)?.addEventListener("click", async () => {
       try {
         const catalog = await loadCatalog();
@@ -1039,15 +1112,67 @@
       ["Threat category", detection.threat_category ? badgeHtml(detection.threat_category, detection.threat_category === "attacker" ? "badge-danger" : "badge-warn") : "—"],
       ["MITRE ATT&CK", mitreHtml],
     ];
-    openDialog({
+    const dialog = openDialog({
       title: `Detection #${detection.id}`,
       wide: true,
       body: `<dl class="dl">${rows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${value}</dd>`).join("")}</dl>
         <div class="field" style="margin-top:14px"><span class="field-label">Stored request body</span>
           ${requestBody ? `<pre class="code">${esc(requestBody)}</pre>` : `<p class="muted small" style="margin:0">${detection.source === "endpoint" ? "No request body was captured." : "Request bodies are captured only for endpoint decoys."}</p>`}
         </div>
-        <div class="field"><span class="field-label">Detection metadata</span>${metadata === "—" ? `<p class="muted small" style="margin:0">—</p>` : metadata}</div>`,
+        <div class="field"><span class="field-label">Detection metadata</span>${metadata === "—" ? `<p class="muted small" style="margin:0">—</p>` : metadata}</div>
+        <section class="card" style="margin-top:14px" aria-labelledby="det-actor-title">
+          <h2 id="det-actor-title">Actor history</h2>
+          <div id="det-actor-history"><p class="muted small" style="margin:0">Loading actor history…</p></div>
+        </section>`,
     });
+    if (!dialog) return;
+    const historyBox = $("#det-actor-history", dialog);
+    if (!historyBox) return;
+    if (!detection.ip_hash) {
+      historyBox.innerHTML = `<p class="muted small" style="margin:0">This detection has no keyed client address.</p>`;
+      return;
+    }
+    api("/api/v1/admin/decoy-detections/" + Number(detection.id) + "/context")
+      .then((data) => {
+        if (!historyBox.isConnected) return;
+        const actor = data && data.actor;
+        if (!actor) {
+          historyBox.innerHTML = `<p class="muted small" style="margin:0">No related activity for this client.</p>`;
+          return;
+        }
+        const actorRows = [
+          ["Actor detections", fmtNumber(actor.detections)],
+          ["First seen", fmtDate(actor.first_seen_at)],
+          ["Last seen", fmtDate(actor.last_seen_at)],
+          ["Decoys", actor.decoys && actor.decoys.length ? actor.decoys.map((item) => `${esc(item.decoy_name || "Decoy")} (#${esc(item.decoy_id)}) × ${fmtNumber(item.count)}`).join(", ") : "—"],
+          ["Methods", actor.methods && actor.methods.length ? actor.methods.map((item) => `<code>${esc(item.method)}</code> × ${fmtNumber(item.count)}`).join(", ") : "—"],
+          ["Sources", actor.sources && actor.sources.length ? actor.sources.map((item) => `${esc(item.source)} × ${fmtNumber(item.count)}`).join(", ") : "—"],
+          ["Attack types", actor.attack_type_distribution && actor.attack_type_distribution.length ? actor.attack_type_distribution.map((item) => `<span class="chip">${esc(item.attack_type)}</span> × ${fmtNumber(item.count)}`).join(" ") : "—"],
+        ];
+        const recentItems = Array.isArray(actor.recent) ? actor.recent : [];
+        const recentRows = recentItems.map((item) => ({
+          time: fmtDate(item.created_at),
+          decoy: item.decoy_name ? `${esc(item.decoy_name)}${item.decoy_id ? `<span class="sub">#${esc(item.decoy_id)}</span>` : ""}` : "—",
+          method: `<code>${esc(item.method || "—")}</code>`,
+          path: `<span class="wrap-anywhere">${esc(item.path || "—")}</span>`,
+          signatures: chipsHtml(item.attack_signatures || []),
+          score: fmtNumber(item.unified_score),
+        }));
+        historyBox.innerHTML = `<dl class="dl">${actorRows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${value}</dd>`).join("")}</dl>
+          <div style="margin-top:12px">${tableHtml([
+            { key: "time", label: "Time" },
+            { key: "decoy", label: "Decoy" },
+            { key: "method", label: "Method" },
+            { key: "path", label: "Path" },
+            { key: "signatures", label: "Signatures" },
+            { key: "score", label: "Score", num: true },
+          ], recentRows, "Recent detections for this actor", "No recent detections for this actor.")}</div>`;
+      })
+      .catch((error) => {
+        if (historyBox.isConnected) {
+          historyBox.innerHTML = `<p class="muted small" style="margin:0">${esc(error.message || "Could not load actor history.")}</p>`;
+        }
+      });
   }
 
   async function renderDetections(view, route, seq) {

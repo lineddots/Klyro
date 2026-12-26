@@ -491,6 +491,56 @@ bool ContainsStandaloneId(const std::string& lower, const std::string& raw)
     return false;
 }
 
+bool HasShellCommand(const std::string& lower)
+{
+    static const std::vector<std::string> commands{"cat", "ls", "id", "whoami", "pwd", "uname"};
+    for (const char* separator : {";", "|", "&&", "$(", "`"})
+    {
+        const std::string marker(separator);
+        size_t pos = 0;
+        while ((pos = lower.find(marker, pos)) != std::string::npos)
+        {
+            size_t index = pos + marker.size();
+            while (index < lower.size() && std::isspace(static_cast<unsigned char>(lower[index])))
+                ++index;
+            for (const std::string& command : commands)
+            {
+                if (lower.compare(index, command.size(), command) != 0)
+                    continue;
+                const size_t after = index + command.size();
+                if (after >= lower.size() ||
+                    !(std::isalnum(static_cast<unsigned char>(lower[after])) ||
+                      lower[after] == '_'))
+                    return true;
+            }
+            pos += marker.size();
+        }
+    }
+    return false;
+}
+
+bool HasTemplateExpression(const std::string& lower)
+{
+    size_t pos = 0;
+    while ((pos = lower.find("${", pos)) != std::string::npos)
+    {
+        const size_t close = lower.find('}', pos + 2);
+        if (close != std::string::npos && close > pos + 2)
+            return true;
+        pos += 2;
+    }
+    return false;
+}
+
+bool IsReservedTestUserAgent(const std::string& value)
+{
+    const std::string agent = TrimCopy(value);
+    for (const char* prefix : {"Klyro-Test/", "WebDecoy-Test/"})
+        if (agent.rfind(prefix, 0) == 0)
+            return true;
+    return false;
+}
+
 std::vector<std::string> ScanAttackSignatures(const std::string& rawBody,
                                               const std::string& contentType)
 {
@@ -499,39 +549,58 @@ std::vector<std::string> ScanAttackSignatures(const std::string& rawBody,
         return found;
     const std::string lower = Lower(rawBody);
     const std::string type = Lower(contentType);
-    const bool json = type.find("json") != std::string::npos;
+    const bool json = type.find("application/json") != std::string::npos;
     const bool xml = type.find("xml") != std::string::npos;
 
     bool sql = false;
-    for (const char* pattern : {"' or '1'='1", "' or 1=1", "union select", "; drop ",
-                               "waitfor delay", "sleep(5)", "xp_cmdshell", "'; drop"})
+    for (const char* pattern : {"' or '1'='1", "' or 1=1", "' and '1'='1", "' and 1=1",
+                               "\" or \"1\"=\"1\"", "' or 'a'='a", "' or ''='",
+                               "union select", "union all select", "union%20select",
+                               "union+select", "drop table", "drop database", "insert into",
+                               "delete from", "; drop ", "'; drop", "; truncate ",
+                               "; delete from ", "waitfor delay", "sleep(", "benchmark(",
+                               "xp_cmdshell", "sp_executesql", "'--", "\"--"})
         if (ContainsLower(lower, pattern))
             sql = true;
+    if (!sql && ContainsLower(lower, "/*") && ContainsLower(lower, "*/"))
+        sql = true;
+    if (!sql && ContainsLower(lower, "select ") &&
+        (ContainsLower(lower, " from") || ContainsLower(lower, "from ")))
+        sql = true;
     if (sql)
         found.push_back("sql_injection");
 
-    bool command = false;
-    for (const char* pattern : {"; whoami", "| cat ", "|cat ", "$(uname", "/bin/bash",
-                               "bash -c", "cmd.exe", "powershell "})
-        if (ContainsLower(lower, pattern))
-            command = true;
+    bool command = HasShellCommand(lower);
+    if (!command)
+        for (const char* pattern : {"/bin/bash", "/bin/sh", "bash -c", "sh -c", "cmd.exe",
+                                   "powershell ", "eval(", "; curl ", "; wget ", "| curl ",
+                                   "| wget "})
+            if (ContainsLower(lower, pattern))
+                command = true;
+    if (!command && HasTemplateExpression(lower))
+        command = true;
     if (ContainsStandaloneId(lower, rawBody))
         command = true;
     if (command)
         found.push_back("command_injection");
 
-    bool xss = ContainsLower(lower, "<script") || ContainsLower(lower, "javascript:") ||
-               ContainsLower(lower, "onerror=") ||
-               (ContainsLower(lower, "<iframe") && ContainsLower(lower, "srcdoc")) ||
-               ContainsLower(lower, "onload=");
-    if (!xss && ContainsLower(lower, "<img") && ContainsLower(lower, "onerror"))
-        xss = true;
+    const bool xss = ContainsLower(lower, "<script") || ContainsLower(lower, "javascript:") ||
+                     ContainsLower(lower, "data:text/html") || ContainsLower(lower, "<iframe") ||
+                     ContainsLower(lower, "onerror=") || ContainsLower(lower, "onload=") ||
+                     ContainsLower(lower, "onclick=") || ContainsLower(lower, "onmouseover=") ||
+                     ContainsLower(lower, "onfocus=") || ContainsLower(lower, "expression(") ||
+                     (ContainsLower(lower, "<img") && ContainsLower(lower, "onerror")) ||
+                     (ContainsLower(lower, "<svg") && ContainsLower(lower, "onload"));
     if (xss)
         found.push_back("xss");
 
-    bool traversal = ContainsLower(lower, "../") || rawBody.find("..\\") != std::string::npos ||
-                     ContainsLower(lower, "%2e%2e%2f") || ContainsLower(lower, "/etc/passwd") ||
-                     ContainsLower(lower, "c:\\windows");
+    const bool traversal = ContainsLower(lower, "../") || rawBody.find("..\\") != std::string::npos ||
+                           ContainsLower(lower, "%2e%2e%2f") || ContainsLower(lower, "%2e%2e%5c") ||
+                           ContainsLower(lower, "%252e%252e%252f") ||
+                           ContainsLower(lower, "%252e%252e%255c") ||
+                           ContainsLower(lower, "..%c0%af") || ContainsLower(lower, "..%c1%9c") ||
+                           ContainsLower(lower, "/etc/passwd") || ContainsLower(lower, "/etc/shadow") ||
+                           ContainsLower(lower, "c:\\windows") || ContainsLower(lower, "c:\\boot.ini");
     if (traversal)
         found.push_back("path_traversal");
 
@@ -545,7 +614,11 @@ std::vector<std::string> ScanAttackSignatures(const std::string& rawBody,
         if (compact.find("\"role\":\"admin\"") != std::string::npos ||
             compact.find("\"isadmin\":true") != std::string::npos ||
             compact.find("\"is_admin\":true") != std::string::npos ||
-            compact.find("\"permissions\":") != std::string::npos)
+            compact.find("\"admin\":true") != std::string::npos ||
+            compact.find("\"permissions\":") != std::string::npos ||
+            compact.find("\"user_type\":\"administrator\"") != std::string::npos ||
+            compact.find("\"privilege\":") != std::string::npos ||
+            compact.find("\"access_level\":") != std::string::npos)
             found.push_back("mass_assignment");
     }
 
@@ -1779,6 +1852,8 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
     std::string kind = "access";
     if (admin)
         kind = request.get_header_value("X-Klyro-Decoy-Test") == "1" ? "test" : "owner";
+    else if (IsReservedTestUserAgent(request.get_header_value("User-Agent")))
+        kind = "test";
 
     std::string arrival;
     if (kind == "access")
@@ -2286,6 +2361,17 @@ ApiResult ListDetections(Database& db, const httplib::Request& request, bool sco
         if (!ValidSourceToken(sourceFilter))
             return Fail(400, "Invalid source filter");
     }
+    bool includeTests = true;
+    if (request.has_param("include_tests"))
+    {
+        const std::string raw = Lower(TrimCopy(request.get_param_value("include_tests")));
+        if (raw == "true" || raw == "1")
+            includeTests = true;
+        else if (raw == "false" || raw == "0")
+            includeTests = false;
+        else
+            return Fail(400, "include_tests must be true or false");
+    }
     std::optional<std::int64_t> minScore;
     if (request.has_param("min_score") && !request.get_param_value("min_score").empty())
     {
@@ -2312,6 +2398,8 @@ ApiResult ListDetections(Database& db, const httplib::Request& request, bool sco
         where += " AND source = ?";
         values.push_back(sourceFilter);
     }
+    if (!includeTests && kindFilter != "test")
+        where += " AND kind != 'test'";
     if (minScore)
     {
         where += " AND unified_score >= ?";
@@ -2328,6 +2416,214 @@ ApiResult ListDetections(Database& db, const httplib::Request& request, bool sco
              " ORDER BY id DESC LIMIT ? OFFSET ?", queryValues))
         items.push_back(DetectionJson(row));
     return Ok(Paged(std::move(items), total, page));
+}
+
+ApiResult EndpointMetrics(Database& db, const httplib::Request& request)
+{
+    std::optional<std::int64_t> decoyId;
+    if (request.has_param("decoy_id") && !TrimCopy(request.get_param_value("decoy_id")).empty())
+    {
+        std::int64_t parsed = 0;
+        if (!ParseId(TrimCopy(request.get_param_value("decoy_id")), parsed))
+            return Fail(400, "decoy_id must be a positive integer");
+        if (db.One("SELECT id FROM decoys WHERE id = ?", parsed).is_null())
+            return Fail(404, "Decoy not found");
+        decoyId = parsed;
+    }
+    std::optional<std::int64_t> propertyId;
+    if (request.has_param("property_id") &&
+        !TrimCopy(request.get_param_value("property_id")).empty())
+    {
+        std::int64_t parsed = 0;
+        if (!ParseId(TrimCopy(request.get_param_value("property_id")), parsed))
+            return Fail(400, "property_id must be a positive integer");
+        if (db.One("SELECT id FROM properties WHERE id = ?", parsed).is_null())
+            return Fail(400, "Unknown property");
+        propertyId = parsed;
+    }
+    int days = 30;
+    if (request.has_param("days") && !TrimCopy(request.get_param_value("days")).empty())
+    {
+        const std::string raw = TrimCopy(request.get_param_value("days"));
+        if (raw.size() > 3 || !DigitsAt(raw, 0, raw.size()))
+            return Fail(400, "days must be an integer between 1 and 90");
+        days = std::atoi(raw.c_str());
+        if (days < 1 || days > 90)
+            return Fail(400, "days must be an integer between 1 and 90");
+    }
+    const std::int64_t nowEpoch = NowEpoch();
+    const std::string until = NowIso();
+    const std::string since = IsoMs(nowEpoch - static_cast<std::int64_t>(days) * 86400);
+    std::string where =
+        " WHERE source = 'endpoint' AND kind = 'access' AND created_at >= ? AND created_at <= ?";
+    std::vector<SqlValue> values;
+    values.push_back(since);
+    values.push_back(until);
+    if (decoyId)
+    {
+        where += " AND decoy_id = ?";
+        values.push_back(*decoyId);
+    }
+    if (propertyId)
+    {
+        where += " AND property_id = ?";
+        values.push_back(*propertyId);
+    }
+    std::int64_t requestVolume = 0;
+    std::int64_t attacksDetected = 0;
+    std::set<std::string> uniqueIps;
+    std::map<std::string, std::int64_t> attackCounts;
+    std::map<std::string, std::int64_t> methodCounts;
+    std::map<std::string, std::int64_t> dayCounts;
+    for (const Json& row : db.RowsBound(
+             "SELECT ip_hash, method, attack_signatures, created_at FROM decoy_detections" + where,
+             values))
+    {
+        ++requestVolume;
+        const std::string ipHash = row.value("ip_hash", std::string());
+        if (!ipHash.empty())
+            uniqueIps.insert(ipHash);
+        const std::string method = row.value("method", std::string());
+        ++methodCounts[method.empty() ? std::string("UNKNOWN") : method];
+        const Json signatures = Json::parse(row.value("attack_signatures", std::string("[]")),
+                                            nullptr, false);
+        if (signatures.is_array() && !signatures.empty())
+        {
+            ++attacksDetected;
+            for (const Json& signature : signatures)
+                if (signature.is_string())
+                    ++attackCounts[signature.get<std::string>()];
+        }
+        const std::string createdAt = row.value("created_at", std::string());
+        if (createdAt.size() >= 10)
+            ++dayCounts[createdAt.substr(0, 10)];
+    }
+    const auto sortedCounts = [](const std::map<std::string, std::int64_t>& counts,
+                                 const char* key) {
+        std::vector<std::pair<std::string, std::int64_t>> ordered(counts.begin(), counts.end());
+        std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
+            if (left.second != right.second)
+                return left.second > right.second;
+            return left.first < right.first;
+        });
+        Json out = Json::array();
+        for (const auto& [name, count] : ordered)
+            out.push_back({{key, name}, {"count", count}});
+        return out;
+    };
+    Json volumeByDay = Json::array();
+    for (const auto& [day, count] : dayCounts)
+        volumeByDay.push_back({{"day", day}, {"count", count}});
+    return Ok({
+        {"decoy_id", decoyId ? Json(*decoyId) : Json(nullptr)},
+        {"property_id", propertyId ? Json(*propertyId) : Json(nullptr)},
+        {"days", days},
+        {"since", since},
+        {"until", until},
+        {"source", "endpoint"},
+        {"request_volume", requestVolume},
+        {"unique_ips", static_cast<std::int64_t>(uniqueIps.size())},
+        {"attacks_detected", attacksDetected},
+        {"attack_type_distribution", sortedCounts(attackCounts, "attack_type")},
+        {"http_method_usage", sortedCounts(methodCounts, "method")},
+        {"volume_by_day", volumeByDay},
+    });
+}
+
+ApiResult DetectionContext(Database& db, std::int64_t detectionId)
+{
+    const Json detection = db.One("SELECT * FROM decoy_detections WHERE id = ?", detectionId);
+    if (detection.is_null())
+        return Fail(404, "Detection not found");
+    const std::string ipHash = detection.value("ip_hash", std::string());
+    Json actor = nullptr;
+    if (!ipHash.empty())
+    {
+        const Json summary = db.One(
+            "SELECT COUNT(*) AS count, MIN(created_at) AS first_seen_at, "
+            "MAX(created_at) AS last_seen_at FROM decoy_detections "
+            "WHERE ip_hash = ? AND kind != 'test'", ipHash);
+        if (!summary.is_null() && summary.value("count", 0LL) > 0)
+        {
+            Json decoys = Json::array();
+            for (const Json& row : db.Rows(
+                     "SELECT decoy_id, decoy_name, COUNT(*) AS count FROM decoy_detections "
+                     "WHERE ip_hash = ? AND kind != 'test' AND decoy_id IS NOT NULL "
+                     "GROUP BY decoy_id, decoy_name ORDER BY count DESC, decoy_id DESC LIMIT 20",
+                     ipHash))
+                decoys.push_back({{"decoy_id", row.value("decoy_id", 0LL)},
+                                  {"decoy_name", row.value("decoy_name", std::string())},
+                                  {"count", row.value("count", 0LL)}});
+            Json sources = Json::array();
+            for (const Json& row : db.Rows(
+                     "SELECT source, COUNT(*) AS count FROM decoy_detections "
+                     "WHERE ip_hash = ? AND kind != 'test' GROUP BY source "
+                     "ORDER BY count DESC, source", ipHash))
+                sources.push_back({{"source", row.value("source", std::string())},
+                                   {"count", row.value("count", 0LL)}});
+            Json methods = Json::array();
+            for (const Json& row : db.Rows(
+                     "SELECT method, COUNT(*) AS count FROM decoy_detections "
+                     "WHERE ip_hash = ? AND kind != 'test' GROUP BY method "
+                     "ORDER BY count DESC, method", ipHash))
+                methods.push_back({{"method", row.value("method", std::string())},
+                                   {"count", row.value("count", 0LL)}});
+            std::map<std::string, std::int64_t> attackCounts;
+            Json recent = Json::array();
+            for (const Json& row : db.Rows(
+                     "SELECT * FROM decoy_detections WHERE ip_hash = ? AND kind != 'test' "
+                     "ORDER BY id DESC", ipHash))
+            {
+                Json signatures = Json::parse(row.value("attack_signatures", std::string("[]")),
+                                              nullptr, false);
+                if (signatures.is_discarded() || !signatures.is_array())
+                    signatures = Json::array();
+                for (const Json& signature : signatures)
+                    if (signature.is_string())
+                        ++attackCounts[signature.get<std::string>()];
+                if (recent.size() < 10)
+                {
+                    std::optional<std::int64_t> decoyId;
+                    if (!IsNullField(row, "decoy_id"))
+                        decoyId = row["decoy_id"].get<std::int64_t>();
+                    recent.push_back({
+                        {"id", row.value("id", 0LL)},
+                        {"created_at", row.value("created_at", std::string())},
+                        {"decoy_id", decoyId ? Json(*decoyId) : Json(nullptr)},
+                        {"decoy_name", row.value("decoy_name", std::string())},
+                        {"source", row.value("source", std::string("decoy_link"))},
+                        {"kind", row.value("kind", std::string())},
+                        {"method", row.value("method", std::string())},
+                        {"path", row.value("path", std::string())},
+                        {"unified_score", row.value("unified_score", 0LL)},
+                        {"threat_category", row.value("threat_category", std::string())},
+                        {"attack_signatures", signatures},
+                    });
+                }
+            }
+            std::vector<std::pair<std::string, std::int64_t>> ordered(attackCounts.begin(),
+                                                                     attackCounts.end());
+            std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
+                if (left.second != right.second)
+                    return left.second > right.second;
+                return left.first < right.first;
+            });
+            Json attackTypes = Json::array();
+            for (const auto& [name, count] : ordered)
+                attackTypes.push_back({{"attack_type", name}, {"count", count}});
+            actor = {
+                {"detections", summary.value("count", 0LL)},
+                {"first_seen_at", summary.value("first_seen_at", std::string())},
+                {"last_seen_at", summary.value("last_seen_at", std::string())},
+                {"decoys", decoys},
+                {"sources", sources},
+                {"methods", methods},
+                {"attack_type_distribution", attackTypes},
+                {"recent", recent},
+            };
+        }
+    }
+    return Ok({{"detection_id", detectionId}, {"ip_hash", ipHash}, {"actor", actor}});
 }
 
 ApiResult ListDomains(Database& db, const httplib::Request& request, const Runtime& runtime)
