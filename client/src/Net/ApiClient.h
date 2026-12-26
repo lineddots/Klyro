@@ -31,6 +31,7 @@ struct KlyroGame
     std::string creatorName;
     bool isFeatured = false;
     long long weeklyVisits = 0;
+    std::string createdAt;
 };
 
 struct ApiResult
@@ -72,6 +73,9 @@ public:
     ApiResult PurchaseAsset(long long assetId);
     ApiResult FetchGamePasses(long long gameId);
     ApiResult PurchaseGamePass(long long passId);
+    ApiResult UploadCrashReport(const std::string& source,
+                                const std::string& clientVersion,
+                                const std::string& log);
     ApiResult FetchFriends();
     ApiResult SearchUsers(const std::string& search);
     ApiResult FetchFriendRequests();

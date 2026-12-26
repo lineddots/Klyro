@@ -31,6 +31,7 @@ constexpr wchar_t kLogFileName[] = L"crash.log";
 constexpr std::size_t kMaxPath = 1024;
 constexpr std::size_t kMaxText = 2048;
 constexpr unsigned long long kMaxLogBytes = 512 * 1024;
+constexpr std::size_t kMaxUploadBytes = 32 * 1024;
 
 wchar_t g_logPath[kMaxPath] = {};
 volatile LONG g_pathState = 0;
@@ -327,6 +328,104 @@ std::wstring FilePath()
     return path[0] != L'\0' ? std::wstring(path) : std::wstring();
 }
 
+bool ReadPending(std::string& log, std::string& source)
+{
+    log.clear();
+    source.clear();
+    const wchar_t* path = EnsureLogPath();
+    if (path[0] == L'\0')
+        return false;
+    const HANDLE file = CreateFileW(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER info{};
+    const unsigned long long fileSize =
+        GetFileSizeEx(file, &info) != FALSE && info.QuadPart > 0
+            ? static_cast<unsigned long long>(info.QuadPart) : 0;
+    const unsigned long long start =
+        fileSize > kMaxUploadBytes ? fileSize - kMaxUploadBytes : 0;
+    if (start > 0)
+    {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(start);
+        if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN))
+        {
+            CloseHandle(file);
+            return false;
+        }
+    }
+    char buffer[kMaxUploadBytes];
+    DWORD total = 0;
+    while (total < static_cast<DWORD>(sizeof(buffer)))
+    {
+        DWORD read = 0;
+        if (!ReadFile(file, buffer + total,
+                static_cast<DWORD>(sizeof(buffer)) - total, &read, nullptr)
+            || read == 0)
+            break;
+        total += read;
+    }
+    CloseHandle(file);
+    if (total == 0)
+        return false;
+    std::size_t begin = 0;
+    if (start == 0 && total >= 3 &&
+        static_cast<unsigned char>(buffer[0]) == 0xEF &&
+        static_cast<unsigned char>(buffer[1]) == 0xBB &&
+        static_cast<unsigned char>(buffer[2]) == 0xBF)
+        begin = 3;
+    if (start > 0)
+    {
+        while (begin < total &&
+               (static_cast<unsigned char>(buffer[begin]) & 0xC0) == 0x80)
+            ++begin;
+    }
+    std::size_t end = total;
+    if (total == static_cast<DWORD>(sizeof(buffer)) && fileSize > kMaxUploadBytes)
+    {
+        // The file is longer than the upload limit; drop a cut UTF-8 sequence.
+        std::size_t cursor = end;
+        std::size_t continuation = 0;
+        while (cursor > begin &&
+               (static_cast<unsigned char>(buffer[cursor - 1]) & 0xC0) == 0x80)
+        {
+            --cursor;
+            ++continuation;
+        }
+        if (cursor > begin)
+        {
+            const unsigned char lead = static_cast<unsigned char>(buffer[cursor - 1]);
+            const std::size_t needed = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 :
+                                       lead >= 0xC0 ? 2 : 1;
+            end = continuation + 1 < needed ? cursor - 1 : cursor + continuation;
+        }
+        else
+        {
+            end = cursor;
+        }
+    }
+    if (end <= begin)
+        return false;
+    log.assign(buffer + begin, end - begin);
+    for (char& ch : log)
+    {
+        const unsigned char value = static_cast<unsigned char>(ch);
+        if ((value < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') || value == 0x7F)
+            ch = ' ';
+    }
+    source = log.find("--- Klyro crash report ---") != std::string::npos ? "crash" : "error";
+    return true;
+}
+
+void ClearPending()
+{
+    const wchar_t* path = EnsureLogPath();
+    if (path[0] != L'\0')
+        DeleteFileW(path);
+}
+
 void WriteError(const wchar_t* context, const std::wstring& message)
 {
     const wchar_t* path = EnsureLogPath();
@@ -383,6 +482,15 @@ void InstallHandler()
 std::wstring FilePath()
 {
     return {};
+}
+
+bool ReadPending(std::string&, std::string&)
+{
+    return false;
+}
+
+void ClearPending()
+{
 }
 
 void WriteError(const wchar_t*, const std::wstring&)

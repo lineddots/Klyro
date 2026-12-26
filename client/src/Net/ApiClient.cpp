@@ -269,6 +269,7 @@ ApiResult ApiClient::FetchGames()
             item.creatorName = game.value("creatorName", "");
             item.isFeatured = game.value("isFeatured", false);
             item.weeklyVisits = game.value("weeklyVisits", 0LL);
+            item.createdAt = game.value("createdAt", "");
             m_Games.push_back(item);
         }
     }
@@ -398,6 +399,17 @@ ApiResult ApiClient::PurchaseGamePass(long long passId)
         result.data["balance"].is_number_integer())
         m_CurrentUser.balance = result.data["balance"].get<long long>();
     return result;
+}
+
+ApiResult ApiClient::UploadCrashReport(const std::string& source,
+                                       const std::string& clientVersion,
+                                       const std::string& log)
+{
+    if (log.empty())
+        return {false, 0, "Crash log is empty", nlohmann::json::object()};
+    return Request("POST", "/api/v1/crash-reports",
+                   {{"source", source}, {"clientVersion", clientVersion}, {"log", log}},
+                   true);
 }
 
 ApiResult ApiClient::FetchFriends()

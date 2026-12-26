@@ -476,6 +476,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             {"gamePasses", {{"list", "/api/v1/games/:id/passes"},
                             {"create", "/api/v1/games/:id/passes"},
                             {"purchase", "/api/v1/game-passes/:id/purchase"}}},
+            {"crashReports", {{"report", "/api/v1/crash-reports"},
+                              {"list", "/api/v1/admin/crash-reports"}}},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -2127,6 +2129,70 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         }
         Audit(db, auth.id, "revoke_moderation_action", "moderation_action", *id);
         Success(response, {{"status", "revoked"}, {"revokedAt", revokedAt}});
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/crash-reports")
+    {
+        if (!RateLimit(db, "crash:" + ClientAddress(request), 10, 3600))
+        {
+            Error(response, 429, "Too many crash reports");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("log") ||
+            !ValidText(body["log"], 32768, false))
+        {
+            Error(response, 400, "Invalid crash report");
+            return;
+        }
+        const Json versionValue = body.value("clientVersion", Json(""));
+        const Json sourceValue = body.value("source", Json(""));
+        if (!ValidText(versionValue, 64) || !ValidText(sourceValue, 32))
+        {
+            Error(response, 400, "Invalid crash report");
+            return;
+        }
+        const std::string clientVersion = versionValue.get<std::string>();
+        const std::string source =
+            sourceValue.get<std::string>() == "crash" ? "crash" : "error";
+        const std::string log = body["log"].get<std::string>();
+        const auto auth = Authenticate(db, request);
+        if (auth)
+            db.Execute("INSERT INTO crash_reports(user_id, client_version, source, log_text, "
+                       "created_at) VALUES(?, ?, ?, ?, ?)",
+                       auth->id, clientVersion, source, log, Now());
+        else
+            db.Execute("INSERT INTO crash_reports(user_id, client_version, source, log_text, "
+                       "created_at) VALUES(NULL, ?, ?, ?, ?)",
+                       clientVersion, source, log, Now());
+        Success(response, {{"id", db.LastInsertId()}, {"received", true}}, 201);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/crash-reports")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json reports = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT c.id, c.user_id, c.client_version, c.source, c.log_text, c.created_at, "
+                 "u.username, u.display_name FROM crash_reports c "
+                 "LEFT JOIN users u ON u.id = c.user_id ORDER BY c.id DESC LIMIT ?", limit))
+            reports.push_back({{"id", row["id"]},
+                               {"userId", row["user_id"]},
+                               {"username", row["username"]},
+                               {"displayName", row["display_name"]},
+                               {"clientVersion", row["client_version"]},
+                               {"source", row["source"]},
+                               {"log", row["log_text"]},
+                               {"createdAt", row["created_at"]}});
+        Success(response, {{"reports", reports}});
         return;
     }
 

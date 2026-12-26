@@ -512,6 +512,17 @@ static int RunApp()
         }
     }
 #endif
+    {
+        std::string pendingCrashLog;
+        std::string pendingCrashSource;
+        if (klyro::CrashLog::ReadPending(pendingCrashLog, pendingCrashSource))
+        {
+            const ApiResult uploadResult = api.UploadCrashReport(
+                pendingCrashSource, KLYRO_CLIENT_VERSION, pendingCrashLog);
+            if (uploadResult.ok)
+                klyro::CrashLog::ClearPending();
+        }
+    }
     auto saveAuthSession = [&]()
     {
         std::string error;
