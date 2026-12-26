@@ -17,6 +17,7 @@ add_executable(klyro-backend
     src/ApiServer.cpp
     src/AgentIdentity.cpp
     src/AiDetections.cpp
+    src/Captcha.cpp
     src/Database.cpp
     src/Decoys.cpp
     src/EdgeSensor.cpp

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -229,6 +230,125 @@ no_hints_browser_ua = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36 KlyroSmokeNoHints/1.0"
 )
+captcha_browser_ua = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def captcha_signals(challenge, action, bot=False):
+    signals = {
+        "client": "web",
+        "invisible": False,
+        "meta": {
+            "siteKey": "klyro-web",
+            "action": action,
+            "challengeNonce": challenge["nonce"],
+            "timestamp": int(time.time() * 1000),
+            "userAgent": captcha_browser_ua,
+            "languages": ["en-US", "en"],
+            "screen": "1920x1080",
+            "viewport": "1366x768",
+            "timezone": "UTC",
+        },
+        "environment": {
+            "webdriver": False,
+            "automationGlobals": [],
+            "platform": "Win32",
+            "plugins": 5,
+            "hardwareConcurrency": 8,
+            "deviceMemory": 8,
+            "touchPoints": 0,
+            "languageCount": 2,
+            "canvasStable": True,
+            "dpr": 1,
+        },
+        "behavioral": {
+            "pointerMoves": 38,
+            "pointerDistance": 940.5,
+            "pointerDuration": 2100,
+            "straightness": 0.74,
+            "directionChanges": 15,
+            "maxSpeed": 980,
+            "clickCount": 1,
+            "clickTrusted": True,
+            "clickDuration": 85,
+            "keydowns": 6,
+            "minKeyInterval": 110,
+            "pasteEvents": 0,
+            "programmaticInputs": 0,
+            "scrollEvents": 0,
+            "touchEvents": 0,
+        },
+        "temporal": {"elapsedMs": 3200, "visibilityChanges": 0, "focusChanges": 1, "hiddenMs": 0},
+    }
+    if bot:
+        signals["meta"]["userAgent"] = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "HeadlessChrome/131.0.0.0 Safari/537.36"
+        )
+        signals["environment"].update({
+            "webdriver": True,
+            "automationGlobals": ["cdc_adoQpoasnfa76pfcZLmcfl_Array"],
+        })
+        signals["behavioral"].update({
+            "pointerMoves": 20,
+            "pointerDistance": 900.0,
+            "directionChanges": 0,
+            "straightness": 1.0,
+            "maxSpeed": 24000,
+            "clickDuration": 2,
+        })
+        signals["temporal"]["elapsedMs"] = 400
+    return signals
+
+
+def captcha_solve(base, action, mode="checkbox", site_key="klyro-web", bot=False):
+    headers = {"User-Agent": captcha_browser_ua}
+    status, challenge_text, _ = raw_request(
+        base, "/api/v1/captcha/challenge?siteKey=" + urllib.parse.quote(site_key),
+        headers=headers,
+    )
+    assert status == 200, (status, challenge_text)
+    challenge = json.loads(challenge_text)
+    signals = captcha_signals(challenge, action, bot=bot)
+    if mode == "invisible":
+        signals["invisible"] = True
+    signals_json = json.dumps(signals, separators=(",", ":"))
+    signals_hash = hashlib.sha256(signals_json.encode()).hexdigest()
+    target = "0" * challenge["difficulty"]
+    nonce = 0
+    while True:
+        digest = hashlib.sha256(
+            (challenge["prefix"] + ":" + signals_hash + ":" + str(nonce)).encode()
+        ).hexdigest()
+        if digest.startswith(target):
+            break
+        nonce += 1
+    time.sleep(challenge.get("minAgeMs", 0) / 1000.0 + 0.05)
+    body = {
+        "siteKey": site_key,
+        "action": action,
+        "signals": signals,
+        "signalsJson": signals_json,
+        "powSolution": {
+            "challengeId": challenge["challengeId"],
+            "nonce": nonce,
+            "hash": digest,
+            "signalsHash": signals_hash,
+        },
+        "powTiming": {"duration": 90, "iterations": nonce + 1, "difficulty": challenge["difficulty"]},
+    }
+    endpoint = "/api/v1/captcha/score" if mode == "invisible" else "/api/v1/captcha/verify"
+    status, response_text, _ = raw_request(base, endpoint, "POST", body=body, headers=headers)
+    payload = json.loads(response_text)
+    return status, payload, challenge, signals_json, signals_hash
+
+
+def captcha_token(base, action, mode="checkbox"):
+    status, payload, _, _, _ = captcha_solve(base, action, mode=mode)
+    assert status == 200 and payload.get("success") is True and payload.get("token"), (status, payload)
+    return payload["token"]
 
 
 with socket.socket() as sock:
@@ -1441,6 +1561,266 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 200 and "text/css" in headers.get("content-type", "") and "--lime: #d3f36b" in css_body, (status, headers)
         status, payload = request(base, "/administrator")
         assert status == 404, (status, payload)
+
+        # ---------- Browser auth pages and Klyro Captcha ----------
+        status, login_page, headers = raw_request(base, "/login")
+        assert status == 200 and "text/html" in headers.get("content-type", ""), (status, headers)
+        assert "Klyro | Sign in or create an account" in login_page and 'id="login-form"' in login_page, login_page[:300]
+        assert "/auth.js" in login_page and "/klyro-captcha.js" in login_page and 'href="/signup"' in login_page, login_page[:500]
+        status, signup_page, _ = raw_request(base, "/signup")
+        assert status == 200 and 'id="signup-form"' in signup_page and 'id="session-view"' in signup_page, signup_page[:300]
+        status, auth_js, headers = raw_request(base, "/auth.js")
+        assert status == 200 and "text/javascript" in headers.get("content-type", ""), (status, headers)
+        assert "/api/v1/auth/web/login" in auth_js and "/api/v1/auth/web/signup" in auth_js, "auth script is missing web auth calls"
+        assert "klyro_session" in auth_js and "KlyroCaptcha" in auth_js, "auth script is missing session or captcha wiring"
+        assert "fcaptcha" not in auth_js.lower() and "webdecoy" not in auth_js.lower(), "auth script still has old branding"
+        status, widget_js, headers = raw_request(base, "/klyro-captcha.js")
+        assert status == 200 and "text/javascript" in headers.get("content-type", ""), (status, headers)
+        assert "KlyroCaptcha" in widget_js and "klyro_captcha_token" in widget_js, "widget script is missing its public API"
+        assert "/api/v1/captcha/challenge" in widget_js and "/api/v1/captcha/verify" in widget_js, "widget script is missing endpoints"
+        assert "fcaptcha" not in widget_js.lower() and "webdecoy" not in widget_js.lower(), "widget script still has old branding"
+        for deep_path in ("/admin/captcha", "/admin/captcha/"):
+            status, body, _ = raw_request(base, deep_path)
+            assert status == 200 and "Klyro | Admin console" in body, (deep_path, status, body[:80])
+        status, admin_page, _ = raw_request(base, "/admin")
+        assert 'id="login-captcha"' in admin_page and '/admin/captcha' in admin_page, "admin login is missing the captcha slot or navigation"
+        status, index_page, _ = raw_request(base, "/")
+        assert 'href="/login"' in index_page and 'href="/signup"' in index_page and 'id="nav-account"' in index_page, "landing page is missing account links"
+
+        status, api_index = request(base, "/api/v1")
+        assert api_index["webAuth"]["login"] == "/api/v1/auth/web/login", api_index["webAuth"]
+        assert api_index["webAuth"]["signup"] == "/api/v1/auth/web/signup", api_index["webAuth"]
+        assert api_index["captcha"]["verify"] == "/api/v1/captcha/verify", api_index["captcha"]
+        assert api_index["captcha"]["siteverify"] == "/api/v1/captcha/siteverify", api_index["captcha"]
+        assert api_index["captchaAdmin"]["settings"] == "/api/v1/admin/captcha", api_index["captchaAdmin"]
+
+        status, config = request(base, "/api/v1/captcha/config")
+        assert status == 200 and config["enabled"] is True and config["mode"] == "checkbox", config
+        assert config["loginEnabled"] is True and config["signupEnabled"] is True, config
+        assert config["siteKey"] == "klyro-web" and config["scriptUrl"] == "/klyro-captcha.js", config
+        assert config["responseField"] == "klyro_captcha_token" and config["header"] == "X-Klyro-Captcha-Token", config
+
+        status, denied_settings = request(base, "/api/v1/admin/captcha", token=tokens[1])
+        assert status == 403, (status, denied_settings)
+        status, captcha_settings = request(base, "/api/v1/admin/captcha", token=tokens[0])
+        assert status == 200 and captcha_settings["enabled"] is True, (status, captcha_settings)
+        assert captcha_settings["difficulty"] == 4 and captcha_settings["threshold"] == 0.5, captcha_settings
+        assert captcha_settings["minAgeMs"] == 1200 and captcha_settings["protectSignup"] is True, captcha_settings
+        setup = captcha_settings["setup"]
+        verify_secret = setup["verifySecret"]
+        assert len(verify_secret) == 48 and setup["responseField"] == "klyro_captcha_token", setup
+        assert setup["scriptUrl"] == "/klyro-captcha.js" and setup["verifyUrl"] == "/api/v1/captcha/verify", setup
+        assert setup["tokenVerifyUrl"] == "/api/v1/captcha/token/verify", setup
+        assert any(route["path"] == "/api/v1/auth/web/signup" for route in setup["protectedRoutes"]), setup
+        for bad_settings in (
+            {"mode": "always"}, {"difficulty": 1}, {"difficulty": 9},
+            {"minAgeMs": -1}, {"threshold": 0.01}, {"threshold": 1.5},
+            {"siteKey": "bad key!"}, {"enabled": "yes"}, {"unknown": 1},
+        ):
+            status, payload = request(base, "/api/v1/admin/captcha", "PUT", bad_settings, tokens[0])
+            assert status == 400, (bad_settings, status, payload)
+        status, updated_settings = request(base, "/api/v1/admin/captcha", "PUT", {"threshold": 0.55, "mode": "invisible"}, tokens[0])
+        assert status == 200 and updated_settings["threshold"] == 0.55 and updated_settings["mode"] == "invisible", (status, updated_settings)
+        status, restored_settings = request(base, "/api/v1/admin/captcha", "PUT", {"threshold": 0.5, "mode": "checkbox"}, tokens[0])
+        assert status == 200 and restored_settings["threshold"] == 0.5 and restored_settings["mode"] == "checkbox", (status, restored_settings)
+
+        status, challenge_text, _ = raw_request(
+            base, "/api/v1/captcha/challenge?siteKey=klyro-web",
+            headers={"User-Agent": captcha_browser_ua},
+        )
+        assert status == 200, (status, challenge_text)
+        challenge_probe = json.loads(challenge_text)
+        assert len(challenge_probe["challengeId"]) == 32 and len(challenge_probe["nonce"]) == 32, challenge_probe
+        assert challenge_probe["prefix"].startswith(challenge_probe["challengeId"] + ":"), challenge_probe
+        assert challenge_probe["difficulty"] == 4 and challenge_probe["minAgeMs"] == 1200, challenge_probe
+        assert challenge_probe["expiresAt"] > int(time.time() * 1000) and len(challenge_probe["sig"]) == 64, challenge_probe
+        status, payload = request(base, "/api/v1/captcha/challenge?siteKey=wrong-key")
+        assert status == 400 and payload["error"] == "invalid_site_key", (status, payload)
+
+        # A human browser solves the proof of work and receives a signed token.
+        status, verified, _, human_json, human_hash = captcha_solve(base, "login")
+        assert status == 200 and verified["success"] is True, (status, verified)
+        assert verified["token"].startswith("klyro_ct.") and verified["action"] == "login", verified
+        assert verified["hostname"] == "127.0.0.1" and verified["mode"] == "checkbox", verified
+        assert verified["score"] == 0.0 and verified["reasons"] == [] and verified["recommendation"] == "allow", verified
+        assert verified["expiresAt"] > int(time.time() * 1000), verified
+
+        # A wrong or swapped proof of work never mints a token.
+        tamper_challenge = json.loads(challenge_text)
+        tamper_signals = captcha_signals(tamper_challenge, "login")
+        tamper_json = json.dumps(tamper_signals, separators=(",", ":"))
+        tamper_hash = hashlib.sha256(tamper_json.encode()).hexdigest()
+        tampered_status, tampered_text, _ = raw_request(
+            base, "/api/v1/captcha/verify", "POST",
+            body={
+                "siteKey": "klyro-web", "action": "login", "signals": tamper_signals,
+                "signalsJson": tamper_json,
+                "powSolution": {"challengeId": tamper_challenge["challengeId"], "nonce": 1,
+                                "hash": "0" * 64, "signalsHash": tamper_hash},
+            },
+            headers={"User-Agent": captcha_browser_ua},
+        )
+        tampered = json.loads(tampered_text)
+        assert tampered_status == 200 and tampered["success"] is False, (tampered_status, tampered)
+        assert tampered["reason"] == "pow_not_satisfied" and "token" not in tampered, tampered
+        assert tampered["score"] >= 0.9, tampered
+        mismatch_status, mismatch_text, _ = raw_request(
+            base, "/api/v1/captcha/verify", "POST",
+            body={
+                "siteKey": "klyro-web", "action": "login", "signals": tamper_signals,
+                "signalsJson": tamper_json,
+                "powSolution": {"challengeId": tamper_challenge["challengeId"], "nonce": 0,
+                                "hash": "0" * 64, "signalsHash": "0" * 64},
+            },
+            headers={"User-Agent": captcha_browser_ua},
+        )
+        mismatched = json.loads(mismatch_text)
+        assert mismatch_status == 200 and mismatched["success"] is False, (mismatch_status, mismatched)
+        assert mismatched["reason"] == "signals_mismatch" and "token" not in mismatched, mismatched
+
+        # An automated browser is blocked by score.
+        status, bot_result, _, _, _ = captcha_solve(base, "login", bot=True)
+        assert status == 200 and bot_result["success"] is False, (status, bot_result)
+        assert bot_result["reason"] == "score_too_high" and "token" not in bot_result, bot_result
+        assert bot_result["score"] >= 0.5 and bot_result["recommendation"] != "allow", bot_result
+        flagged = {entry["id"] for entry in bot_result["reasons"]}
+        assert {"webdriver", "automation_globals", "automated_user_agent"} <= flagged, bot_result["reasons"]
+
+        # Invisible mode scores without a widget click.
+        status, invisible_result, _, _, _ = captcha_solve(base, "login", mode="invisible")
+        assert status == 200 and invisible_result["success"] is True, (status, invisible_result)
+        assert invisible_result["mode"] == "invisible" and invisible_result["token"], invisible_result
+        assert invisible_result["score"] < 0.5, invisible_result
+
+        # Token verification is secret-protected and single-use.
+        status, token_result = request(base, "/api/v1/captcha/token/verify", "POST",
+                                       {"token": verified["token"], "secret": verify_secret})
+        assert status == 200 and token_result["valid"] is True, (status, token_result)
+        assert token_result["site_key"] == "klyro-web" and token_result["action"] == "login", token_result
+        assert token_result["hostname"] == "127.0.0.1" and token_result["score"] == 0.0, token_result
+        status, token_result = request(base, "/api/v1/captcha/token/verify", "POST",
+                                       {"token": verified["token"], "secret": verify_secret})
+        assert status == 200 and token_result["valid"] is False and token_result["reason"] == "token_already_used", token_result
+        status, token_result = request(base, "/api/v1/captcha/token/verify", "POST",
+                                       {"token": verified["token"], "secret": "wrong-secret"})
+        assert status == 401 and token_result["valid"] is False and token_result["reason"] == "invalid_secret", (status, token_result)
+        status, forged_result = request(base, "/api/v1/captcha/token/verify", "POST",
+                                        {"token": verified["token"][:-4] + "0000", "secret": verify_secret})
+        assert status == 200 and forged_result["valid"] is False and forged_result["reason"] == "invalid_signature", forged_result
+        ip_token = captcha_token(base, "login")
+        status, ip_result = request(base, "/api/v1/captcha/token/verify", "POST",
+                                    {"token": ip_token, "secret": verify_secret, "remoteip": "203.0.113.7"})
+        assert status == 200 and ip_result["valid"] is False and ip_result["reason"] == "ip_mismatch", ip_result
+
+        # Siteverify accepts JSON and form bodies, and retries are idempotent.
+        site_token = captcha_token(base, "login")
+        status, site_result = request(base, "/api/v1/captcha/siteverify", "POST",
+                                      {"secret": verify_secret, "response": site_token})
+        assert status == 200 and site_result["success"] is True and site_result["error-codes"] == [], site_result
+        assert site_result["action"] == "login" and site_result["hostname"] == "127.0.0.1", site_result
+        assert site_result["score"] < 0.5 and site_result["challenge_ts"].endswith(".000Z"), site_result
+        status, site_replay = request(base, "/api/v1/captcha/siteverify", "POST",
+                                      {"secret": verify_secret, "response": site_token})
+        assert status == 200 and site_replay["success"] is False, site_replay
+        assert site_replay["error-codes"] == ["timeout-or-duplicate"], site_replay
+        status, site_missing = request(base, "/api/v1/captcha/siteverify", "POST", {"secret": verify_secret})
+        assert status == 200 and site_missing["error-codes"] == ["missing-input-response"], site_missing
+        status, site_bad_secret = request(base, "/api/v1/captcha/siteverify", "POST",
+                                          {"secret": "wrong-secret", "response": "x"})
+        assert status == 200 and site_bad_secret["error-codes"] == ["invalid-input-secret"], site_bad_secret
+        form_token = captcha_token(base, "login")
+        form_body = ("secret=" + verify_secret + "&response=" + urllib.parse.quote(form_token) +
+                     "&idempotency_key=smoke-order-1")
+        status, form_text, _ = raw_bytes_request(
+            base, "/api/v1/captcha/siteverify", "POST", form_body,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        form_result = json.loads(form_text)
+        assert status == 200 and form_result["success"] is True, (status, form_result)
+        status, repeat_text, _ = raw_bytes_request(
+            base, "/api/v1/captcha/siteverify", "POST", form_body,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        repeat_result = json.loads(repeat_text)
+        assert status == 200 and repeat_result["success"] is True, (status, repeat_result)
+        assert repeat_result["hostname"] == form_result["hostname"], repeat_result
+
+        # Browser sign up and sign in require a token for their action.
+        status, missing_captcha = request(base, "/api/v1/auth/web/signup", "POST",
+                                          {"username": "web_player", "password": "test-password-123"})
+        assert status == 403 and missing_captcha["error"] == "captcha_required", (status, missing_captcha)
+        status, bad_captcha = request(base, "/api/v1/auth/web/signup", "POST",
+                                      {"username": "web_player", "password": "test-password-123",
+                                       "captchaToken": "klyro_ct.invalid.token"})
+        assert status == 403 and bad_captcha["error"] == "captcha_failed", (status, bad_captcha)
+        signup_token = captcha_token(base, "signup")
+        status, web_user = request(base, "/api/v1/auth/web/signup", "POST",
+                                   {"username": "web_player", "password": "test-password-123",
+                                    "displayName": "Web Player", "captchaToken": signup_token})
+        assert status == 201 and web_user["username"] == "web_player", (status, web_user)
+        assert web_user["role"] == "user" and web_user["displayName"] == "Web Player", web_user
+        assert web_user["token"], web_user
+        status, web_me = request(base, "/api/v1/users/me", token=web_user["token"])
+        assert status == 200 and web_me["username"] == "web_player", (status, web_me)
+
+        status, missing_login_captcha = request(base, "/api/v1/auth/web/login", "POST",
+                                                {"username": "web_player", "password": "test-password-123"})
+        assert status == 403 and missing_login_captcha["error"] == "captcha_required", (status, missing_login_captcha)
+        wrong_action_token = captcha_token(base, "signup")
+        status, wrong_action = request(base, "/api/v1/auth/web/login", "POST",
+                                       {"username": "web_player", "password": "test-password-123",
+                                        "captchaToken": wrong_action_token})
+        assert status == 403 and wrong_action["error"] == "captcha_failed", (status, wrong_action)
+        assert wrong_action["reason"] == "action_mismatch", wrong_action
+        login_token = captcha_token(base, "login")
+        status, web_login = request(base, "/api/v1/auth/web/login", "POST",
+                                    {"username": "web_player", "password": "test-password-123",
+                                     "captchaToken": login_token})
+        assert status == 200 and web_login["token"] and web_login["username"] == "web_player", (status, web_login)
+        replay_token = captcha_token(base, "login")
+        status, first_login = request(base, "/api/v1/auth/web/login", "POST",
+                                      {"username": "web_player", "password": "test-password-123",
+                                       "captchaToken": replay_token})
+        assert status == 200 and first_login["token"], (status, first_login)
+        status, replayed_login = request(base, "/api/v1/auth/web/login", "POST",
+                                         {"username": "web_player", "password": "test-password-123",
+                                          "captchaToken": replay_token})
+        assert status == 403 and replayed_login["error"] == "captcha_failed", (status, replayed_login)
+        assert replayed_login["reason"] == "token_already_used", replayed_login
+        # The header form of the token is accepted too.
+        header_token = captcha_token(base, "login")
+        header_status, header_text, _ = raw_request(
+            base, "/api/v1/auth/web/login", "POST",
+            body={"username": "web_player", "password": "test-password-123"},
+            headers={"X-Klyro-Captcha-Token": header_token},
+        )
+        header_login = json.loads(header_text)
+        assert header_status == 200 and header_login["token"], (header_status, header_login)
+        admin_login_token = captcha_token(base, "login")
+        status, admin_web_login = request(base, "/api/v1/auth/web/login", "POST",
+                                          {"username": "first_player", "password": "test-password-123",
+                                           "captchaToken": admin_login_token})
+        assert status == 200 and admin_web_login["role"] == "admin" and admin_web_login["token"], (status, admin_web_login)
+
+        status, verdicts = request(base, "/api/v1/admin/captcha/verdicts?limit=10", token=tokens[0])
+        assert status == 200 and len(verdicts["items"]) >= 5, (status, verdicts)
+        latest = verdicts["items"][0]
+        assert {"id", "action", "mode", "score", "passed", "reason", "reasons", "ipHash", "createdAt"} <= set(latest), latest
+        assert len(latest["ipHash"]) <= 19, latest
+        status, captcha_settings = request(base, "/api/v1/admin/captcha", token=tokens[0])
+        stats = captcha_settings["stats"]
+        assert stats["total"] >= 6 and stats["passed"] >= 3, stats
+        assert stats["failed"] >= 2 and stats["redeemed"] >= 1, stats
+        assert captcha_settings["actions"] and any(item["action"] in ("login", "signup") for item in captcha_settings["actions"]), captcha_settings["actions"]
+        status, rotated = request(base, "/api/v1/admin/captcha/rotate-secret", "POST", {}, tokens[0])
+        assert status == 200 and len(rotated["verifySecret"]) == 48, (status, rotated)
+        assert rotated["verifySecret"] != verify_secret, rotated
+        status, old_secret = request(base, "/api/v1/captcha/token/verify", "POST",
+                                     {"token": "x", "secret": verify_secret})
+        assert status == 401, (status, old_secret)
+        status, new_secret = request(base, "/api/v1/captcha/siteverify", "POST",
+                                     {"secret": rotated["verifySecret"], "response": "x"})
+        assert status == 200 and new_secret["error-codes"] == ["invalid-input-response"], (status, new_secret)
 
         # ---------- API keys: scopes, defaults, validation, validate-key ----------
         status, default_key = request(base, "/api/v1/admin/api-keys", "POST",

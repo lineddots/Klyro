@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#10120f">
   <meta name="robots" content="noindex, nofollow">
-  <meta name="description" content="Klyro admin console for decoys, detections, verified agents, edge sensor, bot detection, AI detections, enforcement, actors, custom domains, and API keys.">
+  <meta name="description" content="Klyro admin console for decoys, detections, verified agents, edge sensor, bot detection, AI detections, enforcement, actors, captcha, custom domains, and API keys.">
   <title>Klyro | Admin console</title>
   <link rel="stylesheet" href="/admin/assets/admin.css">
   <script src="/admin/assets/admin.js" defer></script>
@@ -33,10 +33,11 @@
           <label for="login-password">Password</label>
           <input id="login-password" name="password" type="password" autocomplete="current-password" required>
         </div>
+        <div id="login-captcha" class="login-captcha" style="margin:4px 0 12px" hidden></div>
         <p id="login-error" class="form-error" role="alert" hidden></p>
         <button class="btn btn-primary btn-block" type="submit" id="login-submit">Sign in</button>
       </form>
-      <p class="login-foot"><a href="/">Back to Klyro</a> · <a href="/compare">Compare</a></p>
+      <p class="login-foot"><a href="/">Back to Klyro</a> · <a href="/signup">Create account</a> · <a href="/compare">Compare</a></p>
     </div>
   </section>
 
@@ -64,6 +65,7 @@
           <a href="/admin/edge" data-link data-route="edge">Edge sensor</a>
           <a href="/admin/bot" data-link data-route="bot">Bot detection</a>
           <a href="/admin/ai-detections" data-link data-route="ai">AI detections</a>
+          <a href="/admin/captcha" data-link data-route="captcha">Captcha</a>
         </div>
         <div class="nav-group">
           <p class="nav-title">Respond</p>

@@ -31,7 +31,9 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
 - Klyro-owned decoys: hidden honeypot links and API endpoint decoys on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), per-method access rules, request-body capture with attack signatures and MITRE ATT&CK hints, click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
-- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, AI detections reports, and enforcement and actor views
+- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, AI detections reports, captcha settings and preview, and enforcement and actor views
+- Klyro-owned browser accounts: `/login` and `/signup` pages with sign-in, account creation, a signed-in account view, sign-out, and navigation links; the desktop sign-in endpoints stay unchanged
+- Klyro-owned Klyro Captcha: a C++ proof-of-work and browser-signal challenge server with a 36-language widget, checkbox and invisible modes, HMAC-SHA256 single-use tokens bound to site key, host, action, and keyed address, token verify and siteverify endpoints, and `/admin/captcha` settings, stats, live preview, and secret rotation
 - Scoped Klyro API keys with `detections:read`, `detections:write`, `domains:read`, `domains:write`, `decoy-delivery:write`, and `automation:read`: optional or required property binding, one-time key reveal, expiry, revocation, last-used tracking, key validation, and key-authenticated detection reads, sensor submission, custom domain management, and an Automation Read API
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
@@ -220,6 +222,7 @@ release branch with pull requests and the validation check.
 |---|---|
 | Health/docs | `GET /health`, `GET /api/v1`, `GET /robots.txt`, `GET /sitemap.xml` |
 | Authentication | `POST /api/v1/auth/signup`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all`, `POST /api/v1/auth/change-password` |
+| Browser accounts and captcha | `GET /login`, `GET /signup`, `GET /auth.js`, `GET /klyro-captcha.js`, `POST /api/v1/auth/web/signup`, `POST /api/v1/auth/web/login`, `GET /api/v1/captcha/config`, `GET /api/v1/captcha/challenge`, `POST /api/v1/captcha/verify`, `POST /api/v1/captcha/score`, `POST /api/v1/captcha/token/verify`, `POST /api/v1/captcha/siteverify`, `GET/PUT/POST/PATCH /api/v1/admin/captcha`, `GET /api/v1/admin/captcha/verdicts`, `POST /api/v1/admin/captcha/rotate-secret` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
 | Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/leave` |
 | Studio projects | `GET/PUT /api/v1/games/:id/project` |
@@ -472,6 +475,22 @@ and through `/api/v1/admin/enforcement`, `/api/v1/admin/response-actions`,
 IP hashes, not raw IP addresses, and keeps WAF changes in its own ledger. See
 [Response actions and enforcement](docs/response-actions.md) for triggers,
 payloads, policy, history restore, and all limits.
+
+The website has browser account pages at `/login` and `/signup`. They sign in
+and sign up through `POST /api/v1/auth/web/login` and
+`POST /api/v1/auth/web/signup`, keep the user session in local storage, show
+the signed-in account with a sign-out button, and link to `/admin` for admin
+accounts. When Klyro Captcha is enabled, those pages and the admin sign-in card
+show a Klyro Captcha check. The check issues a signed proof-of-work challenge,
+collects browser signals, scores automation, behavior, input, and environment
+evidence, and returns a single-use token bound to the site key, host, action,
+and keyed IP hash. Admins configure Klyro Captcha in `/admin/captcha` and
+through `GET/PUT /api/v1/admin/captcha`. Tokens are verified with
+`POST /api/v1/captcha/token/verify` (verify secret required) and
+`POST /api/v1/captcha/siteverify`. The desktop sign-in endpoints are not gated.
+The captcha stores keyed IP hashes and verdict summaries, not raw addresses or
+form values. See [Klyro Captcha](docs/captcha.md) for the widget API, endpoints,
+scoring weights, and limits.
 
 The edge sensor runs inside the backend before normal routing on every website
 request, except `/api/*`, `/health`, and the excluded static prefixes. It flags

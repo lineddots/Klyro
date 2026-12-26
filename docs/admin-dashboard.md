@@ -23,6 +23,7 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/edge` | Edge sensor summary, settings, and recent requests |
 | `/admin/bot` | Bot detection summary, detections, and heartbeats |
 | `/admin/ai-detections` | AI scrapers, browser plugins, agents, vision AI, LLM referrals, traffic compare, and AI detections |
+| `/admin/captcha` | Captcha settings, live preview, setup, actions, and recent verdicts |
 | `/admin/enforcement` | Enforcement overview |
 | `/admin/enforcement/policy` | Token-enforced routes, allowlist, and machine tokens |
 | `/admin/enforcement/actions` | Response Actions list and editor |
@@ -43,11 +44,13 @@ The page uses the same Content Security Policy as the main site.
 
 1. Open `/admin`.
 2. Enter a username and password for an account with the `admin` role.
-3. The page calls `POST /api/v1/auth/login`.
-4. An account without the admin role is refused and stays signed out.
-5. On success, the session token is kept in `sessionStorage` for that browser
+3. When Klyro Captcha protection is on, complete the Klyro Captcha widget in
+   the login card first. The card links to `/signup` for a new account.
+4. The page calls `POST /api/v1/auth/web/login` with the captcha token.
+5. An account without the admin role is refused and stays signed out.
+6. On success, the session token is kept in `sessionStorage` for that browser
    tab. Closing the tab ends the stored session token.
-6. **Sign out** calls `POST /api/v1/auth/logout` and clears the stored token.
+7. **Sign out** calls `POST /api/v1/auth/logout` and clears the stored token.
 
 Every data request uses `Authorization: Bearer <admin session token>` against
 the admin JSON API. API keys that start with `sk_live_` are different: they
@@ -254,6 +257,28 @@ opens the action editor with the trigger and score threshold preselected.
 
 See [Response actions and enforcement](response-actions.md) for rules, limits,
 and API routes.
+
+## Captcha
+
+The Captcha page at `/admin/captcha` manages Klyro Captcha. The banner shows
+whether captcha is enabled, the mode, and which browser forms are protected.
+Tiles show verifications, passed and blocked counts, pass rate, average score,
+and redeemed tokens.
+
+- **Settings** saves `enabled`, `mode` (checkbox or invisible), `protectSignup`,
+  `protectLogin`, `siteKey`, `difficulty` (2-6), `minAgeMs` (0-15000), and
+  `threshold` (0.05-0.95) with `PUT /api/v1/admin/captcha`.
+- **Live preview** renders the widget with the current site key and the
+  `preview` action, then shows the score or failure reason.
+- **Setup** lists the endpoints, shows the verify secret with a Copy button,
+  rotates the verify secret, and shows examples for embedding the widget and
+  verifying a token.
+- **Actions** lists recent actions with pass counts.
+- **Recent verdicts** lists the latest checks with time, action, mode, score,
+  result, reasons, and truncated keyed address hash.
+
+See [Klyro Captcha](captcha.md) for the widget API, endpoints, scoring, and
+limits.
 
 ## Custom domains
 

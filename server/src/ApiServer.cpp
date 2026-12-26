@@ -1,5 +1,6 @@
 #include "ApiServer.h"
 
+#include "Captcha.h"
 #include "AgentIdentity.h"
 #include "AiDetections.h"
 #include "Database.h"
@@ -560,6 +561,181 @@ bool ValidBotPagePath(const Json& value)
            value.get<std::string>().rfind("/", 0) == 0;
 }
 
+std::string WebHostname(const httplib::Request& request)
+{
+    return Captcha::Hostname(request.get_header_value("Origin"),
+                             request.get_header_value("Referer"),
+                             request.get_header_value("Host"));
+}
+
+std::string RequestCaptchaToken(const httplib::Request& request, const Json& body)
+{
+    const std::string header = request.get_header_value("X-Klyro-Captcha-Token");
+    if (!header.empty())
+        return header;
+    if (body.is_object())
+    {
+        if (body.contains("captchaToken") && body["captchaToken"].is_string())
+            return body["captchaToken"].get<std::string>();
+        if (body.contains("klyro_captcha_token") && body["klyro_captcha_token"].is_string())
+            return body["klyro_captcha_token"].get<std::string>();
+    }
+    return "";
+}
+
+void RespondApi(httplib::Response& response, const Captcha::ApiResult& result)
+{
+    Respond(response, result.status, result.body);
+}
+
+Json SessionPayload(const Json& user, const std::string& token)
+{
+    return {{"id", user["id"]}, {"username", user["username"]},
+            {"displayName", user["display_name"]}, {"bio", user["bio"]},
+            {"avatarColor", user["avatar_color"]}, {"status", "online"},
+            {"balance", user["balance"]}, {"role", user["role"]},
+            {"createdAt", user["created_at"]}, {"token", token}};
+}
+
+std::string CreateSession(Database& db, std::int64_t userId)
+{
+    const std::string token = RandomHex();
+    const std::string now = Now();
+    db.Execute("DELETE FROM sessions WHERE expires_at <= ?", now);
+    db.Execute("INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
+               Sha256(token), userId, AfterSeconds(30LL * 86400), now);
+    db.Execute("UPDATE users SET status = 'online' WHERE id = ?", userId);
+    return token;
+}
+
+void HandleSignup(Database& db, const httplib::Request& request, httplib::Response& response,
+                  Captcha::Runtime* captchaRuntime, bool returnSession)
+{
+    if (!RateLimit(db, "signup:" + ClientAddress(request), 5, 3600))
+    {
+        Error(response, 429, "Too many signup attempts");
+        return;
+    }
+    const Json body = ReadBody(request);
+    if (!body.is_object() || !body.contains("username") || !body.contains("password"))
+    {
+        Error(response, 400, "username and password are required");
+        return;
+    }
+    if (!ValidUsername(body["username"]))
+    {
+        Error(response, 400, "Invalid username");
+        return;
+    }
+    if (!body["password"].is_string() || body["password"].get<std::string>().size() < 8 ||
+        body["password"].get<std::string>().size() > 128)
+    {
+        Error(response, 400, "Password must be 8-128 characters");
+        return;
+    }
+    const Json displayName = body.value("displayName", body["username"]);
+    if (!ValidDisplayName(displayName))
+    {
+        Error(response, 400, "Invalid display name");
+        return;
+    }
+    if (captchaRuntime)
+    {
+        const Captcha::WebAuthCheck check = Captcha::CheckWebAuth(
+            db, *captchaRuntime, "signup", RequestCaptchaToken(request, body),
+            WebHostname(request), ClientAddress(request));
+        if (!check.ok)
+        {
+            Respond(response, check.failure.status, check.failure.body);
+            return;
+        }
+    }
+    const std::string salt = RandomHex(16);
+    try
+    {
+        db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, created_at) "
+                   "VALUES(?, ?, ?, ?, '', ?)",
+                   body["username"].get<std::string>(), displayName.get<std::string>(),
+                   salt, PasswordHash(body["password"].get<std::string>(), salt), Now());
+    }
+    catch (const std::exception& exception)
+    {
+        if (std::string(exception.what()).find("UNIQUE") != std::string::npos)
+        {
+            Error(response, 409, "Username already exists");
+            return;
+        }
+        throw;
+    }
+    const Json row = db.One(
+        "SELECT id, username, display_name, bio, avatar_color, status, balance, role, created_at "
+        "FROM users WHERE username = ?",
+        body["username"].get<std::string>());
+    if (returnSession)
+    {
+        const std::string token = CreateSession(db, row["id"].get<std::int64_t>());
+        Audit(db, row["id"].get<std::int64_t>(), "signup", "user", row["id"].get<std::int64_t>());
+        Success(response, SessionPayload(row, token), 201);
+        return;
+    }
+    Success(response, PublicUser(row), 201);
+}
+
+void HandleLogin(Database& db, const httplib::Request& request, httplib::Response& response,
+                 Captcha::Runtime* captchaRuntime)
+{
+    if (!RateLimit(db, "login:" + ClientAddress(request), 10, 60))
+    {
+        Error(response, 429, "Too many login attempts");
+        return;
+    }
+    const Json body = ReadBody(request);
+    if (!body.is_object() || !body.contains("username") || !body.contains("password") ||
+        !body["username"].is_string() || !body["password"].is_string())
+    {
+        Error(response, 400, "username and password are required");
+        return;
+    }
+    if (captchaRuntime)
+    {
+        const Captcha::WebAuthCheck check = Captcha::CheckWebAuth(
+            db, *captchaRuntime, "login", RequestCaptchaToken(request, body),
+            WebHostname(request), ClientAddress(request));
+        if (!check.ok)
+        {
+            Respond(response, check.failure.status, check.failure.body);
+            return;
+        }
+    }
+    const Json user = db.One(
+        "SELECT id, username, display_name, bio, avatar_color, status, balance, role, "
+        "created_at, password_salt, password_hash FROM users WHERE username = ?",
+        body["username"].get<std::string>());
+    if (user.is_null() ||
+        !VerifyPassword(body["password"].get<std::string>(),
+                        user.value("password_salt", ""), user.value("password_hash", "")))
+    {
+        Error(response, 401, "Invalid credentials");
+        return;
+    }
+    const Json ban = db.One(
+        "SELECT reason, expires_at FROM moderation_actions WHERE target_user_id = ? "
+        "AND action = 'ban' AND revoked_at IS NULL "
+        "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
+        user["id"].get<std::int64_t>(), Now());
+    if (!ban.is_null())
+    {
+        Respond(response, 403, {{"error", "Account is banned"},
+                                {"reason", ban.value("reason", "")},
+                                {"expiresAt", ban["expires_at"]}});
+        return;
+    }
+    const std::string token = CreateSession(db, user["id"].get<std::int64_t>());
+    Audit(db, user["id"].get<std::int64_t>(), "login", "user",
+          user["id"].get<std::int64_t>());
+    Success(response, SessionPayload(user, token));
+}
+
 void SendHtmlPage(const std::string& page, httplib::Response& response)
 {
     response.set_header("Cache-Control", "no-cache");
@@ -622,11 +798,14 @@ std::string EdgeIpHash(const std::string& secret, const std::string& ip)
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
+                   const std::string& authPage, const std::string& authJs,
                    const std::string& adminPage, const std::string& adminCss,
                    const std::string& adminJs,
                    const std::string& botDetectionScript,
+                   const std::string& captchaScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
                    const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
+                   Captcha::Runtime& captchaRuntime,
                    const httplib::Request& request, httplib::Response& response)
 {
     const std::string& path = request.path;
@@ -658,6 +837,25 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
         response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && path == "/klyro-captcha.js")
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(captchaScript, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && path == "/auth.js")
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(authJs, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && (path == "/login" || path == "/signup"))
+    {
+        SendHtmlPage(authPage, response);
         return;
     }
     if (method == "GET" && (path == "/admin" || path == "/admin/" ||
@@ -709,6 +907,17 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Success(response, {
             {"auth", Json::array({"/api/v1/auth/signup", "/api/v1/auth/login",
                                   "/api/v1/auth/logout"})},
+            {"webAuth", {{"signup", "/api/v1/auth/web/signup"},
+                         {"login", "/api/v1/auth/web/login"}}},
+            {"captcha", {{"config", "/api/v1/captcha/config"},
+                         {"challenge", "/api/v1/captcha/challenge"},
+                         {"verify", "/api/v1/captcha/verify"},
+                         {"score", "/api/v1/captcha/score"},
+                         {"tokenVerify", "/api/v1/captcha/token/verify"},
+                         {"siteverify", "/api/v1/captcha/siteverify"}}},
+            {"captchaAdmin", {{"settings", "/api/v1/admin/captcha"},
+                              {"verdicts", "/api/v1/admin/captcha/verdicts"},
+                              {"rotateSecret", "/api/v1/admin/captcha/rotate-secret"}}},
             {"users", "/api/v1/users"},
             {"games", "/api/v1/games"},
             {"gameRooms", {{"join", "/api/v1/games/:id/join"},
@@ -780,6 +989,46 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "GET" && path == "/api/v1/captcha/config")
+    {
+        Success(response, Captcha::PublicConfig(db));
+        return;
+    }
+    if (method == "GET" && path == "/api/v1/captcha/challenge")
+    {
+        const std::string siteKey = request.has_param("siteKey")
+            ? request.get_param_value("siteKey") : std::string();
+        RespondApi(response, Captcha::Challenge(db, captchaRuntime, ClientAddress(request),
+                                                siteKey, WebHostname(request)));
+        return;
+    }
+    if (method == "POST" && (path == "/api/v1/captcha/verify" ||
+                             path == "/api/v1/captcha/score"))
+    {
+        const Json body = ReadBody(request);
+        if (!body.is_object())
+        {
+            Error(response, 400, "Request body must be a JSON object");
+            return;
+        }
+        RespondApi(response, Captcha::Verify(db, captchaRuntime, body, ClientAddress(request),
+                                             request.get_header_value("User-Agent"),
+                                             WebHostname(request),
+                                             path == "/api/v1/captcha/score"));
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/captcha/token/verify")
+    {
+        RespondApi(response, Captcha::TokenVerify(db, captchaRuntime, ReadBody(request)));
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/captcha/siteverify")
+    {
+        RespondApi(response, Captcha::SiteVerify(
+            db, captchaRuntime, request.get_header_value("Content-Type"), request.body));
+        return;
+    }
+
     if (method == "GET" && path.rfind("/assets/", 0) == 0)
     {
         const std::string key = path.substr(8);
@@ -812,108 +1061,23 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
 
     if (method == "POST" && path == "/api/v1/auth/signup")
     {
-        if (!RateLimit(db, "signup:" + ClientAddress(request), 5, 3600))
-        {
-            Error(response, 429, "Too many signup attempts");
-            return;
-        }
-        const Json body = ReadBody(request);
-        if (!body.is_object() || !body.contains("username") || !body.contains("password"))
-        {
-            Error(response, 400, "username and password are required");
-            return;
-        }
-        if (!ValidUsername(body["username"]))
-        {
-            Error(response, 400, "Invalid username");
-            return;
-        }
-        if (!body["password"].is_string() || body["password"].get<std::string>().size() < 8 ||
-            body["password"].get<std::string>().size() > 128)
-        {
-            Error(response, 400, "Password must be 8-128 characters");
-            return;
-        }
-        const Json displayName = body.value("displayName", body["username"]);
-        if (!ValidDisplayName(displayName))
-        {
-            Error(response, 400, "Invalid display name");
-            return;
-        }
-        const std::string salt = RandomHex(16);
-        try
-        {
-            db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, created_at) "
-                       "VALUES(?, ?, ?, ?, '', ?)",
-                       body["username"].get<std::string>(), displayName.get<std::string>(),
-                       salt, PasswordHash(body["password"].get<std::string>(), salt), Now());
-        }
-        catch (const std::exception& exception)
-        {
-            if (std::string(exception.what()).find("UNIQUE") != std::string::npos)
-            {
-                Error(response, 409, "Username already exists");
-                return;
-            }
-            throw;
-        }
-        const Json row = db.One("SELECT id, username, display_name, bio, created_at "
-                                "FROM users WHERE username = ?",
-                                body["username"].get<std::string>());
-        Success(response, PublicUser(row), 201);
+        HandleSignup(db, request, response, nullptr, false);
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/auth/web/signup")
+    {
+        HandleSignup(db, request, response, &captchaRuntime, true);
         return;
     }
 
     if (method == "POST" && path == "/api/v1/auth/login")
     {
-        if (!RateLimit(db, "login:" + ClientAddress(request), 10, 60))
-        {
-            Error(response, 429, "Too many login attempts");
-            return;
-        }
-        const Json body = ReadBody(request);
-        if (!body.is_object() || !body.contains("username") || !body.contains("password") ||
-            !body["username"].is_string() || !body["password"].is_string())
-        {
-            Error(response, 400, "username and password are required");
-            return;
-        }
-        const Json user = db.One(
-            "SELECT id, username, display_name, bio, avatar_color, status, balance, role, "
-            "created_at, password_salt, password_hash FROM users WHERE username = ?",
-            body["username"].get<std::string>());
-        if (user.is_null() ||
-            !VerifyPassword(body["password"].get<std::string>(),
-                            user.value("password_salt", ""), user.value("password_hash", "")))
-        {
-            Error(response, 401, "Invalid credentials");
-            return;
-        }
-        const Json ban = db.One(
-            "SELECT reason, expires_at FROM moderation_actions WHERE target_user_id = ? "
-            "AND action = 'ban' AND revoked_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
-            user["id"].get<std::int64_t>(), Now());
-        if (!ban.is_null())
-        {
-            Respond(response, 403, {{"error", "Account is banned"},
-                                    {"reason", ban.value("reason", "")},
-                                    {"expiresAt", ban["expires_at"]}});
-            return;
-        }
-        const std::string token = RandomHex();
-        const std::string now = Now();
-        db.Execute("DELETE FROM sessions WHERE expires_at <= ?", now);
-        db.Execute("INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
-                   Sha256(token), user["id"].get<std::int64_t>(), AfterSeconds(30LL * 86400), now);
-        db.Execute("UPDATE users SET status = 'online' WHERE id = ?", user["id"].get<std::int64_t>());
-        Audit(db, user["id"].get<std::int64_t>(), "login", "user",
-              user["id"].get<std::int64_t>());
-        Success(response, {{"id", user["id"]}, {"username", user["username"]},
-                           {"displayName", user["display_name"]}, {"bio", user["bio"]},
-                           {"avatarColor", user["avatar_color"]}, {"status", "online"},
-                           {"balance", user["balance"]}, {"role", user["role"]},
-                           {"createdAt", user["created_at"]}, {"token", token}});
+        HandleLogin(db, request, response, nullptr);
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/auth/web/login")
+    {
+        HandleLogin(db, request, response, &captchaRuntime);
         return;
     }
 
@@ -2887,6 +3051,46 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (path == "/api/v1/admin/captcha" || path.rfind("/api/v1/admin/captcha/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        if (method == "GET" && path == "/api/v1/admin/captcha")
+        {
+            RespondApi(response, Captcha::GetSettings(db));
+            return;
+        }
+        if ((method == "PUT" || method == "PATCH" || method == "POST") &&
+            path == "/api/v1/admin/captcha")
+        {
+            const Captcha::ApiResult result = Captcha::UpdateSettings(db, ReadBody(request));
+            if (result.status == 200)
+                Audit(db, auth.id, "update_captcha_settings", "captcha_settings", 1, "");
+            RespondApi(response, result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/captcha/rotate-secret")
+        {
+            const Captcha::ApiResult result = Captcha::RotateVerifySecret(db);
+            if (result.status == 200)
+                Audit(db, auth.id, "rotate_captcha_secret", "captcha_settings", 1, "");
+            RespondApi(response, result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/captcha/verdicts")
+        {
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200) : 50;
+            RespondApi(response, Captcha::ListVerdicts(db, limit));
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
     if (path.rfind("/api/v1/admin/response-actions", 0) == 0 ||
         path.rfind("/api/v1/admin/enforcement", 0) == 0 ||
         path.rfind("/api/v1/admin/waf-integrations", 0) == 0 ||
@@ -3801,6 +4005,9 @@ int RunApiServer(const std::string& host, int port,
     const std::string adminCss = LoadWebPage(webDirectory, "admin.css");
     const std::string adminJs = LoadWebPage(webDirectory, "admin.js");
     const std::string botDetectionScript = LoadWebPage(webDirectory, "bot-detection.js");
+    const std::string authPage = LoadWebPage(webDirectory, "auth.html");
+    const std::string authJs = LoadWebPage(webDirectory, "auth.js");
+    const std::string captchaScript = LoadWebPage(webDirectory, "klyro-captcha.js");
 
     Database database(databasePath);
     database.Migrate(migrationDirectory);
@@ -3830,6 +4037,7 @@ int RunApiServer(const std::string& host, int port,
         ResponseActions::RunWorker(database, databaseMutex, responseWorkerStop);
     });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
+    Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
@@ -3843,8 +4051,9 @@ int RunApiServer(const std::string& host, int port,
                                     publicBaseUrl, telemetrySecret))
                 return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          adminPage, adminCss, adminJs, botDetectionScript, publicBaseUrl,
-                          deviceIdHmacSecret, telemetrySecret, decoyRuntime, request, response);
+                          authPage, authJs, adminPage, adminCss, adminJs, botDetectionScript,
+                          captchaScript, publicBaseUrl, deviceIdHmacSecret, telemetrySecret,
+                          decoyRuntime, captchaRuntime, request, response);
         }
         catch (const std::exception& exception)
         {

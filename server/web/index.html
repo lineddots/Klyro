@@ -215,6 +215,7 @@
         <a href="#worlds">Discover</a>
         <a href="/compare">Compare</a>
         <a href="#about">About</a>
+        <a href="/login" id="nav-account">Sign in</a>
         <a class="nav-cta" href="https://github.com/klyroX101010/Klyro/releases" target="_blank" rel="noopener noreferrer">Get Klyro <span aria-hidden="true">↗</span></a>
       </nav>
     </header>
@@ -293,6 +294,8 @@
       <span>Made for curious minds.</span>
       <div class="footer-links">
         <a href="/compare">Compare</a>
+        <a href="/login">Sign in</a>
+        <a href="/signup">Create account</a>
         <a href="/admin">Admin</a>
         <a href="https://github.com/klyroX101010/Klyro" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="/api/v1">API</a>
@@ -329,6 +332,15 @@
   </dialog>
 
   <script>
+    (function updateAccountLink() {
+      const link = document.getElementById("nav-account");
+      if (!link) return;
+      try {
+        const stored = JSON.parse(localStorage.getItem("klyro_session") || "null");
+        const user = stored && stored.token && stored.user ? stored.user : null;
+        if (user) link.textContent = user.displayName || user.username || "Account";
+      } catch (error) { /* keep the sign in link */ }
+    })();
     const grid = document.getElementById("game-grid");
     const search = document.getElementById("game-search");
     const gameDialog = document.getElementById("game-dialog");

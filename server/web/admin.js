@@ -250,6 +250,7 @@
     }
     const username = $("#login-username");
     if (username) username.focus();
+    setupLoginCaptcha();
   }
 
   function startSession(token, user) {
@@ -261,6 +262,101 @@
     $("#app-view").hidden = false;
     $("#admin-user").textContent = (user.displayName || user.username || "Admin") + " · " + (user.role || "admin");
     handleRoute();
+  }
+
+  const loginCaptcha = { config: null, widgetId: "", mode: "checkbox", required: false };
+
+  function loadCaptchaScript() {
+    if (window.KlyroCaptcha) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const existing = document.querySelector("script[data-klyro-captcha-script]");
+      if (existing) {
+        existing.addEventListener("load", () => resolve(Boolean(window.KlyroCaptcha)));
+        existing.addEventListener("error", () => resolve(false));
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = "/klyro-captcha.js";
+      script.async = true;
+      script.dataset.klyroCaptchaScript = "1";
+      script.addEventListener("load", () => resolve(Boolean(window.KlyroCaptcha)));
+      script.addEventListener("error", () => resolve(false));
+      document.head.appendChild(script);
+    });
+  }
+
+  async function setupLoginCaptcha() {
+    const slot = $("#login-captcha");
+    if (!slot) return;
+    slot.hidden = true;
+    let config = { enabled: false };
+    try {
+      const response = await fetch("/api/v1/captcha/config", { headers: { Accept: "application/json" } });
+      if (response.ok) config = await response.json();
+    } catch (error) {
+      config = { enabled: false };
+    }
+    loginCaptcha.config = config;
+    loginCaptcha.required = Boolean(config.enabled && config.loginEnabled);
+    loginCaptcha.mode = config.mode === "invisible" ? "invisible" : "checkbox";
+    if (loginCaptcha.widgetId && window.KlyroCaptcha) {
+      try { window.KlyroCaptcha.destroy(loginCaptcha.widgetId); } catch (error) { /* ignore */ }
+      loginCaptcha.widgetId = "";
+    }
+    slot.innerHTML = "";
+    if (!loginCaptcha.required) return;
+    slot.hidden = false;
+    if (loginCaptcha.mode === "invisible") {
+      const note = document.createElement("p");
+      note.className = "muted small";
+      note.style.margin = "0";
+      note.textContent = "Protected by Klyro Captcha. Verification runs when you sign in.";
+      slot.appendChild(note);
+      return;
+    }
+    const loaded = await loadCaptchaScript();
+    if (!loaded || !window.KlyroCaptcha) {
+      const note = document.createElement("p");
+      note.className = "form-error";
+      note.style.margin = "0";
+      note.textContent = "The security check could not load. Reload the page.";
+      slot.appendChild(note);
+      return;
+    }
+    try {
+      loginCaptcha.widgetId = window.KlyroCaptcha.render(slot, {
+        siteKey: config.siteKey,
+        action: "login",
+        theme: "dark",
+      });
+    } catch (error) {
+      loginCaptcha.widgetId = "";
+    }
+  }
+
+  function resetLoginCaptcha() {
+    if (loginCaptcha.widgetId && window.KlyroCaptcha) window.KlyroCaptcha.reset(loginCaptcha.widgetId);
+  }
+
+  async function resolveLoginCaptcha() {
+    if (!loginCaptcha.required) return "";
+    if (loginCaptcha.mode === "invisible") {
+      if (!window.KlyroCaptcha) throw new Error("The security check is unavailable. Reload the page.");
+      let result;
+      try {
+        result = await window.KlyroCaptcha.execute(loginCaptcha.config.siteKey, { action: "login" });
+      } catch (error) {
+        throw new Error(error && error.message ? error.message : "The security check could not start.");
+      }
+      if (!result || !result.success || !result.token) {
+        throw new Error((result && result.message) || "The security check was not accepted. Try again.");
+      }
+      return result.token;
+    }
+    const token = loginCaptcha.widgetId && window.KlyroCaptcha
+      ? window.KlyroCaptcha.getResponse(loginCaptcha.widgetId) : "";
+    if (!token) throw new Error("Complete the security check first.");
+    return token;
   }
 
   async function onLogin(event) {
@@ -278,21 +374,25 @@
     }
     submit.disabled = true;
     try {
-      const result = await api("/api/v1/auth/login", {
+      const captchaToken = await resolveLoginCaptcha();
+      const result = await api("/api/v1/auth/web/login", {
         method: "POST",
         anonymous: true,
-        body: { username, password },
+        body: { username, password, captchaToken },
       });
       if (!result || result.role !== "admin") {
         errorBox.textContent = "This account does not have the admin role.";
         errorBox.hidden = false;
+        resetLoginCaptcha();
         return;
       }
       form.reset();
+      resetLoginCaptcha();
       startSession(result.token, result);
     } catch (error) {
       errorBox.textContent = error.message || "Sign in failed.";
       errorBox.hidden = false;
+      resetLoginCaptcha();
     } finally {
       submit.disabled = false;
     }
@@ -390,6 +490,7 @@
     if (path === "/admin/edge") return { key: "edge" };
     if (path === "/admin/bot") return { key: "bot" };
     if (path === "/admin/ai-detections") return { key: "ai" };
+    if (path === "/admin/captcha") return { key: "captcha" };
     if (path === "/admin/enforcement" || path === "/admin/enforcement/overview") return { key: "enforcement", tab: "overview" };
     const enforcement = path.match(/^\/admin\/enforcement\/(policy|actions|setup|history)$/);
     if (enforcement) return { key: "enforcement", tab: enforcement[1] };
@@ -414,6 +515,7 @@
     edge: "Edge sensor",
     bot: "Bot detection",
     ai: "AI detections",
+    captcha: "Captcha",
     enforcement: "Enforcement",
     actors: "Actors",
     actor: "Actor",
@@ -431,6 +533,7 @@
     edge: renderEdge,
     bot: renderBot,
     ai: renderAiDetections,
+    captcha: renderCaptcha,
     enforcement: renderEnforcement,
     actors: renderActors,
     actor: renderActor,
@@ -3578,6 +3681,231 @@
       }
     });
     await load();
+  }
+
+  // ---------- Captcha ----------
+
+  let captchaPreviewWidget = "";
+
+  function captchaVerdictsTable(items) {
+    return tableHtml([
+      { key: "time", label: "Time" }, { key: "action", label: "Action" }, { key: "mode", label: "Mode" },
+      { key: "score", label: "Score", num: true }, { key: "result", label: "Result" },
+      { key: "reasons", label: "Reasons" }, { key: "ip", label: "Address hash" },
+    ], (Array.isArray(items) ? items : []).map((item) => {
+      const reasons = Array.isArray(item.reasons) ? item.reasons : [];
+      const text = reasons.map((entry) =>
+        entry && typeof entry === "object" ? (entry.reason || entry.id || "") : String(entry)
+      ).filter(Boolean).slice(0, 3).join("; ");
+      return {
+        time: fmtDate(item.createdAt),
+        action: esc(item.action || "(none)"),
+        mode: esc(item.mode || "checkbox"),
+        score: Number(item.score || 0).toFixed(2),
+        result: item.passed ? badgeHtml("Passed", "badge-ok") : badgeHtml("Blocked", "badge-danger"),
+        reasons: text ? esc(text) : "—",
+        ip: `<code>${esc(item.ipHash || "—")}</code>`,
+      };
+    }), "Captcha verdicts", "No captcha verifications yet. Use the live preview or open the sign in page.");
+  }
+
+  async function renderCaptcha(view, route, seq) {
+    if (captchaPreviewWidget && window.KlyroCaptcha) {
+      try { window.KlyroCaptcha.destroy(captchaPreviewWidget); } catch (error) { /* ignore */ }
+      captchaPreviewWidget = "";
+    }
+    view.innerHTML = pageHead("Captcha", "Protect sign in and sign up with proof of work, browser signals, and single-use tokens.") +
+      `<p class="muted">Loading captcha settings…</p>`;
+    let data;
+    try {
+      data = await api("/api/v1/admin/captcha");
+    } catch (error) {
+      if (isCurrent(seq)) {
+        view.innerHTML = pageHead("Captcha", "") +
+          `<div class="banner banner-danger" role="alert">${esc(error.message || "Could not load captcha settings.")}</div>`;
+      }
+      return;
+    }
+    if (!isCurrent(seq)) return;
+    const stats = data.stats || {};
+    const setup = data.setup || {};
+    const actions = Array.isArray(data.actions) ? data.actions : [];
+    const verdicts = Array.isArray(data.verdicts) ? data.verdicts : [];
+    const modeOptions = [["checkbox", "Checkbox"], ["invisible", "Invisible"]];
+    const origin = window.location.origin;
+    const embedCode = '<script src="' + origin + '/klyro-captcha.js"><\/script>\n' +
+      '<div data-klyro-captcha="' + esc(data.siteKey) + '" data-action="login"><\/div>';
+    const verifyCode = 'KlyroCaptcha.configure({ serverUrl: "' + origin + '" });\n' +
+      'const result = await KlyroCaptcha.execute("' + esc(data.siteKey) + '", { action: "login" });\n' +
+      'await fetch("/api/v1/captcha/token/verify", {\n' +
+      '  method: "POST",\n' +
+      '  headers: { "Content-Type": "application/json" },\n' +
+      '  body: JSON.stringify({ token: result.token, secret: "<verify-secret>" })\n' +
+      '});';
+
+    view.innerHTML = pageHead("Captcha", "Protect sign in and sign up with proof of work, browser signals, and single-use tokens.",
+      `<button type="button" class="btn btn-ghost" id="captcha-refresh">Refresh</button>`) + `
+      ${bannerHtml(`<strong>${data.enabled ? "Captcha is enabled" : "Captcha is disabled"}</strong> · Mode: <strong>${esc(data.mode)}</strong> · Sign up protected: <strong>${data.protectSignup ? "yes" : "no"}</strong> · Sign in protected: <strong>${data.protectLogin ? "yes" : "no"}</strong>`, data.enabled ? "info" : "warn")}
+      <div class="tiles">
+        ${tile("Verifications", fmtNumber(stats.total), fmtNumber((stats.last24h && stats.last24h.total) || 0) + " in the last 24h")}
+        ${tile("Passed", fmtNumber(stats.passed), "Issued a single-use token")}
+        ${tile("Blocked", fmtNumber(stats.failed), "No token issued", Number(stats.failed || 0) > 0 ? "tile-warn" : "")}
+        ${tile("Pass rate", stats.total ? Math.round(Number(stats.passRate || 0) * 100) + "%" : "—", "Average score " + Number(stats.avgScore || 0).toFixed(2))}
+        ${tile("Tokens redeemed", fmtNumber(stats.redeemed), "Verified by a backend")}
+      </div>
+      <div class="two-col">
+        <section class="card" aria-labelledby="captcha-settings-title">
+          <h2 id="captcha-settings-title">Settings</h2>
+          <p class="card-sub">The browser sign in and sign up pages use these settings. Desktop app sign in and API keys are not changed.</p>
+          <form id="captcha-settings-form" novalidate>
+            <div class="check-list" style="margin-bottom:12px">
+              <label class="check"><input type="checkbox" name="enabled" ${data.enabled ? "checked" : ""}> <span>Enable captcha for browser sign in and sign up</span></label>
+              <label class="check"><input type="checkbox" name="protectSignup" ${data.protectSignup ? "checked" : ""}> <span>Protect sign up</span></label>
+              <label class="check"><input type="checkbox" name="protectLogin" ${data.protectLogin ? "checked" : ""}> <span>Protect sign in</span></label>
+            </div>
+            <div class="field-row">
+              <div class="field"><label for="captcha-mode">Mode</label><select id="captcha-mode" name="mode">${options(modeOptions, data.mode)}</select><span class="hint">Invisible runs the check when the form submits.</span></div>
+              <div class="field"><label for="captcha-site-key">Site key</label><input id="captcha-site-key" name="siteKey" type="text" maxlength="64" value="${esc(data.siteKey)}" required></div>
+            </div>
+            <div class="field-row-3">
+              <div class="field"><label for="captcha-difficulty">PoW difficulty</label><input id="captcha-difficulty" name="difficulty" type="number" min="2" max="6" step="1" value="${esc(data.difficulty)}"><span class="hint">Leading hex zeros (2-6).</span></div>
+              <div class="field"><label for="captcha-min-age">Minimum wait (ms)</label><input id="captcha-min-age" name="minAgeMs" type="number" min="0" max="15000" step="100" value="${esc(data.minAgeMs)}"><span class="hint">Hold time before submit.</span></div>
+              <div class="field"><label for="captcha-threshold">Block threshold</label><input id="captcha-threshold" name="threshold" type="number" min="0.05" max="0.95" step="0.05" value="${esc(data.threshold)}"><span class="hint">At or above this score fails.</span></div>
+            </div>
+            <p class="form-error" id="captcha-settings-error" role="alert" hidden></p>
+            <div class="page-actions">
+              <button type="submit" class="btn btn-primary" id="captcha-save">Save settings</button>
+              <span class="muted small">Updated ${fmtDate(data.updatedAt)}</span>
+            </div>
+          </form>
+        </section>
+        <section class="card" aria-labelledby="captcha-preview-title">
+          <h2 id="captcha-preview-title">Live preview</h2>
+          <p class="card-sub">Render the widget with your current site key. Preview checks use the action <code>preview</code>.</p>
+          <div id="captcha-preview"></div>
+          <p class="muted small" id="captcha-preview-result" role="status" aria-live="polite" style="margin:10px 0 0"></p>
+        </section>
+      </div>
+      <section class="card" aria-labelledby="captcha-setup-title">
+        <h2 id="captcha-setup-title">Setup</h2>
+        <p class="card-sub">Use the verify secret on your own backend to redeem tokens. Tokens are signed, expire after ${fmtNumber(setup.tokenTtlSeconds || 300)} seconds, and work once.</p>
+        <div class="copy-row" style="margin-bottom:12px">
+          <input id="captcha-verify-secret" type="text" readonly value="${esc(setup.verifySecret || "")}" aria-label="Verify secret">
+          <button type="button" class="btn btn-sm" data-copy-value="${esc(setup.verifySecret || "")}">Copy secret</button>
+          <button type="button" class="btn btn-sm btn-danger" id="captcha-rotate-secret">Rotate secret</button>
+        </div>
+        <div class="grid-2">
+          <div>
+            <p class="field-label" style="margin-bottom:6px">Endpoints</p>
+            <dl class="dl">
+              <dt>Widget</dt><dd><code>${esc(setup.scriptUrl || "/klyro-captcha.js")}</code></dd>
+              <dt>Challenge</dt><dd><code>GET ${esc(setup.challengeUrl || "")}</code></dd>
+              <dt>Verify</dt><dd><code>POST ${esc(setup.verifyUrl || "")}</code></dd>
+              <dt>Invisible score</dt><dd><code>POST ${esc(setup.scoreUrl || "")}</code></dd>
+              <dt>Token verify</dt><dd><code>POST ${esc(setup.tokenVerifyUrl || "")}</code></dd>
+              <dt>Site verify</dt><dd><code>POST ${esc(setup.siteverifyUrl || "")}</code></dd>
+            </dl>
+          </div>
+          <div>
+            <div class="subhead" style="margin-bottom:6px"><p class="field-label" style="margin:0">Embed the widget</p><button type="button" class="btn btn-sm" data-copy-value="${esc(embedCode)}">Copy snippet</button></div>
+            <pre class="code">${esc(embedCode)}</pre>
+          </div>
+        </div>
+        <p class="field-label" style="margin:14px 0 6px">Verify a token on your server</p>
+        <pre class="code">${esc(verifyCode)}</pre>
+        <p class="form-note" style="margin-top:12px">Browser sign in and sign up call <code>POST /api/v1/auth/web/login</code> and <code>POST /api/v1/auth/web/signup</code>. They require a token for the matching action when protection is on.</p>
+      </section>
+      <section class="card" aria-labelledby="captcha-actions-title">
+        <h2 id="captcha-actions-title">Actions</h2>
+        ${actions.length ? `<div class="chips">${actions.map((item) => `<span class="chip">${esc(item.action || "(none)")} · ${fmtNumber(item.passed)}/${fmtNumber(item.total)} passed</span>`).join("")}</div>` : `<p class="card-sub" style="margin:0">No verifications recorded yet.</p>`}
+      </section>
+      <section class="card" aria-labelledby="captcha-verdicts-title">
+        <div class="subhead"><h2 id="captcha-verdicts-title">Recent verdicts</h2></div>
+        ${captchaVerdictsTable(verdicts)}
+      </section>`;
+
+    $$("[data-copy-value]", view).forEach((button) => {
+      button.addEventListener("click", () => copyText(button.dataset.copyValue));
+    });
+
+    $("#captcha-refresh", view)?.addEventListener("click", () => renderCaptcha(view, route, seq));
+
+    $("#captcha-settings-form", view)?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const errorBox = $("#captcha-settings-error", view);
+      const submit = $("#captcha-save", view);
+      errorBox.hidden = true;
+      const payload = {
+        enabled: Boolean(form.enabled.checked),
+        protectSignup: Boolean(form.protectSignup.checked),
+        protectLogin: Boolean(form.protectLogin.checked),
+        mode: form.mode.value,
+        siteKey: form.siteKey.value.trim(),
+        difficulty: Number(form.difficulty.value),
+        minAgeMs: Number(form.minAgeMs.value),
+        threshold: Number(form.threshold.value),
+      };
+      submit.disabled = true;
+      try {
+        await api("/api/v1/admin/captcha", { method: "PUT", body: payload });
+        notify("Captcha settings saved.");
+        await renderCaptcha(view, route, seq);
+      } catch (error) {
+        errorBox.textContent = error.message || "Could not save captcha settings.";
+        errorBox.hidden = false;
+        if (submit.isConnected) submit.disabled = false;
+      }
+    });
+
+    $("#captcha-rotate-secret", view)?.addEventListener("click", async () => {
+      const confirmed = await confirmDialog({
+        title: "Rotate verify secret?",
+        message: "Backends that use the old secret will get 401 until you update them. Tokens that are not redeemed stay valid until they expire.",
+        confirmLabel: "Rotate secret",
+        danger: true,
+      });
+      if (!confirmed) return;
+      try {
+        await api("/api/v1/admin/captcha/rotate-secret", { method: "POST", body: {} });
+        notify("Verify secret rotated.");
+        await renderCaptcha(view, route, seq);
+      } catch (error) {
+        notify(error.message || "Could not rotate the secret.", "error");
+      }
+    });
+
+    const previewSlot = $("#captcha-preview", view);
+    if (previewSlot) {
+      loadCaptchaScript().then((loaded) => {
+        if (!loaded || !window.KlyroCaptcha || !isCurrent(seq)) return;
+        const currentSlot = $("#captcha-preview", view);
+        if (!currentSlot) return;
+        try {
+          if (captchaPreviewWidget && window.KlyroCaptcha) window.KlyroCaptcha.destroy(captchaPreviewWidget);
+        } catch (error) { /* ignore */ }
+        try {
+          captchaPreviewWidget = window.KlyroCaptcha.render(currentSlot, {
+            siteKey: data.siteKey,
+            action: "preview",
+            theme: "dark",
+            callback: (token, result) => {
+              const status = $("#captcha-preview-result", view);
+              if (status) status.textContent = "Preview passed with score " + Number((result && result.score) || 0).toFixed(2) + ".";
+            },
+            onError: (result) => {
+              const status = $("#captcha-preview-result", view);
+              if (status) {
+                status.textContent = "Preview blocked: " + ((result && (result.message || result.reason)) || "verification failed") +
+                  ". Score " + Number((result && result.score) || 0).toFixed(2) + ".";
+              }
+            },
+          });
+        } catch (error) {
+          captchaPreviewWidget = "";
+        }
+      });
+    }
   }
 
   async function renderNotFound(view, route, seq) {

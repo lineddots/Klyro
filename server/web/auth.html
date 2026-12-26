@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10120f">
+  <meta name="description" content="Sign in to Klyro or create a new Klyro account to play, build, and share worlds.">
+  <title>Klyro | Sign in or create an account</title>
+  <link rel="stylesheet" href="/admin/assets/admin.css">
+  <style>
+    .auth-card { width: min(460px, 100%); }
+    .btn-block { width: 100%; }
+    .auth-tabs { display: flex; gap: 4px; margin: 18px 0 4px; padding: 4px; border: 1px solid var(--line); border-radius: 9px; background: #121511; }
+    .auth-tabs a { flex: 1; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; border: 1px solid transparent; border-radius: 6px; color: #aeb1a6; font-size: 13px; font-weight: 650; }
+    .auth-tabs a:hover { color: var(--lime); }
+    .auth-tabs a[aria-current="page"] { background: var(--lime-soft); border-color: rgba(211, 243, 107, .3); color: #f3f2ea; }
+    .auth-captcha { display: flex; justify-content: center; margin: 4px 0 14px; }
+    .auth-captcha .klyro-captcha { width: 100%; max-width: none; }
+    .auth-account { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px 12px; margin: 20px 0 22px; font-size: 13px; }
+    .auth-account dt { color: var(--muted); }
+    .auth-account dd { margin: 0; overflow-wrap: anywhere; }
+    .auth-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+    .auth-note { margin: 0 0 12px; color: #8a8e83; font-size: 12px; line-height: 1.5; text-align: center; }
+    .auth-card .field { margin-bottom: 12px; }
+    .auth-card .btn-block { margin-top: 4px; }
+    .auth-switch { margin: 14px 0 0; color: #8a8e83; font-size: 12px; text-align: center; }
+    .auth-switch a { color: var(--lime); }
+    @media (max-width: 520px) { .auth-account { grid-template-columns: 1fr; gap: 2px 0; } .auth-account dd { margin-bottom: 8px; } }
+  </style>
+  <script src="/klyro-captcha.js" defer></script>
+  <script src="/auth.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#auth-main">Skip to main content</a>
+
+  <section id="auth-view" class="login" aria-labelledby="auth-title">
+    <div class="login-card auth-card">
+      <a class="brand" href="/" aria-label="Klyro home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M6 4v16M6 12l12-8M10 15l8 5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span>KLYRO</span>
+      </a>
+      <p class="eyebrow" id="auth-eyebrow">Account</p>
+      <h1 id="auth-title">Sign in to Klyro</h1>
+      <p class="muted" id="auth-subtitle">Welcome back. Sign in to play, build, and connect with friends.</p>
+
+      <nav class="auth-tabs" aria-label="Account options">
+        <a href="/login" id="tab-login">Sign in</a>
+        <a href="/signup" id="tab-signup">Create account</a>
+      </nav>
+
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+        </div>
+        <div id="login-captcha" class="auth-captcha" hidden></div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button class="btn btn-primary btn-block" type="submit" id="login-submit">Sign in</button>
+        <p class="auth-switch">New to Klyro? <a href="/signup">Create an account</a></p>
+      </form>
+
+      <form id="signup-form" novalidate hidden>
+        <div class="field">
+          <label for="signup-username">Username</label>
+          <input id="signup-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" minlength="3" required aria-describedby="signup-username-hint">
+          <span class="hint" id="signup-username-hint">3-32 characters: letters, numbers, hyphens, or underscores.</span>
+        </div>
+        <div class="field">
+          <label for="signup-display-name">Display name <span class="muted">(optional)</span></label>
+          <input id="signup-display-name" name="displayName" type="text" autocomplete="nickname" maxlength="50">
+        </div>
+        <div class="field">
+          <label for="signup-password">Password</label>
+          <input id="signup-password" name="password" type="password" autocomplete="new-password" maxlength="128" minlength="8" required aria-describedby="signup-password-hint">
+          <span class="hint" id="signup-password-hint">Use 8-128 characters.</span>
+        </div>
+        <div class="field">
+          <label for="signup-confirm">Confirm password</label>
+          <input id="signup-confirm" name="confirm" type="password" autocomplete="new-password" maxlength="128" minlength="8" required>
+        </div>
+        <div id="signup-captcha" class="auth-captcha" hidden></div>
+        <p id="signup-error" class="form-error" role="alert" hidden></p>
+        <button class="btn btn-primary btn-block" type="submit" id="signup-submit">Create account</button>
+        <p class="auth-switch">Already have an account? <a href="/login">Sign in</a></p>
+      </form>
+
+      <p class="login-foot"><a href="/">Back to Klyro</a> · <a href="/compare">Compare</a> · <a href="/admin">Admin</a></p>
+    </div>
+  </section>
+
+  <section id="session-view" class="login" aria-labelledby="session-title" hidden>
+    <div class="login-card auth-card">
+      <a class="brand" href="/" aria-label="Klyro home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M6 4v16M6 12l12-8M10 15l8 5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span>KLYRO</span>
+      </a>
+      <p class="eyebrow">Signed in</p>
+      <h1 id="session-title">Welcome back</h1>
+      <p class="muted" id="session-summary"></p>
+      <dl class="auth-account">
+        <dt>Username</dt>
+        <dd id="account-username">—</dd>
+        <dt>Display name</dt>
+        <dd id="account-display-name">—</dd>
+        <dt>Role</dt>
+        <dd id="account-role">—</dd>
+        <dt>Joined</dt>
+        <dd id="account-joined">—</dd>
+      </dl>
+      <div class="auth-actions">
+        <a class="btn btn-primary" href="/">Explore worlds</a>
+        <a class="btn btn-ghost" id="session-admin" href="/admin" hidden>Admin console</a>
+        <button class="btn btn-ghost" id="logout-button" type="button">Sign out</button>
+      </div>
+      <p class="login-foot"><a href="/">Back to Klyro</a> · <a href="/compare">Compare</a></p>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
