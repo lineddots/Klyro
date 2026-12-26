@@ -28,6 +28,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Klyro-owned browser bot detection: two-phase checks for automation, headless browsers, AI crawlers and extensions, behavior, fingerprints, and honeypot fields, plus a heartbeat and LLM referral counts
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
+- Klyro-owned decoy links: hidden honeypot URLs on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
 - Windows sign-in sessions are encrypted with DPAPI and restored on the next launch
 - Calibri-compatible Carlito UI font bundled with the desktop client
 - Windows builds launch directly into the GUI without a command prompt window
@@ -228,6 +229,8 @@ release branch with pull requests and the validation check.
 | Bot detection | `POST /api/v1/bot/heartbeat`, `POST /api/v1/bot/detect`, `GET /api/v1/admin/bot/detections`, `GET /api/v1/admin/bot/heartbeats`, `GET /api/v1/admin/bot/summary` |
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
+| Decoy links | `GET/POST /api/v1/admin/decoys`, `GET/PATCH/DELETE /api/v1/admin/decoys/:id`, `GET /api/v1/admin/decoys/:id/detections`, `GET /api/v1/admin/decoy-detections` |
+| Decoy hosting and measurement | `GET/POST /api/v1/admin/decoy-domains`, `POST /api/v1/admin/decoy-domains/:id/verify`, `DELETE /api/v1/admin/decoy-domains/:id`, `GET/POST /api/v1/admin/properties`, `GET/POST /api/v1/admin/api-keys`, `DELETE /api/v1/admin/api-keys/:id`, `POST /api/v1/decoy-deliveries` |
 | Moderation | `POST /api/v1/reports`, `GET /api/v1/admin/reports`, `POST /api/v1/admin/reports/resolve` |
 | Anti-cheat | `POST /api/v1/anticheat/events`, `POST /api/v1/anticheat/device-id`, `GET /api/v1/admin/anticheat/events`, `GET /api/v1/admin/anticheat/devices`, `POST /api/v1/admin/anticheat/events/:id/review` |
 | Sanctions | `GET /api/v1/moderation/me`, `GET/POST /api/v1/admin/moderation/actions`, `POST /api/v1/admin/moderation/actions/:id/revoke` |
@@ -509,6 +512,115 @@ separated by `:`, `,`, or spaces. The backend trusts these headers only when the
 token matches. Unknown suite names stay unclassified. Handshake classes never
 change the score or the response. Without the secret and headers, handshakes
 stay unclassified. Add verified agent and handshake data to your privacy notice.
+
+Decoy links are honeypot URLs outside the normal visitor journey. A request to
+a decoy URL records a decoy detection, then returns the response set for that
+decoy. Decoys live on the shared decoy domain or on a verified custom domain.
+The shared decoy URL is `https://{short_code}.d.{site hostname}{path}`. Set
+`KLYRO_DECOY_SHARED_DOMAIN` (for example `d.klyro.example`) to use your own
+shared base domain, and point a wildcard DNS record at Klyro. A shared-domain
+decoy answers on every path under its subdomain and stores that single decoy.
+The full URL is in the `url` field. Custom-domain decoys answer only on their
+verified domain at their exact `path`. Requests to other paths on a decoy host
+return 404 and never show the main site. Klyro does not change DNS records or
+issue TLS certificates; terminate TLS for decoy hosts at your reverse proxy.
+
+Admins create decoys with `POST /api/v1/admin/decoys`. Fields are `name`,
+`path`, `trigger_action` (`log`, `block`, `poison`, or `redirect`), optional
+`description`, `redirect_url`, `poison_content`, `click_limit` (1 to 1,000,000),
+`expires_at` (UTC ISO 8601, or a date that means 00:00 UTC, must be in the
+future), `is_active`, `property_id`, `custom_domain_id`, and `decoy_type`
+(only `link`). Create responses give counts as unavailable.
+`GET /api/v1/admin/decoys` and `GET /api/v1/admin/decoys/:id` add the activity
+counts. The list takes `status` (`all`, `active`, `inactive`), `sort` (`created`,
+`accesses`, `status`), `search` (short code), `page`, and `page_size`. `PATCH`
+updates fields: `is_active: false` pauses and `is_active: true` resumes.
+Read-only keys such as `activity` or `clicks_count` in `POST` or `PATCH` are
+rejected.
+
+Decoys are live as soon as they are created. A live decoy answers with its
+configured action: `log` returns 200 `{"status":"ok"}`, `block` returns 403
+`{"error":"access forbidden"}`, `poison` returns 200 with `poison_content` (or
+a generic `{"status":"success","data":[]}` object when it is unset), and
+`redirect` returns 302 with the `Location` header (or 200 `{"status":"ok"}`
+when `redirect_url` is unset). Each decoy object reports `state` (`live`,
+`paused`, `expired`, or `click_limit_reached`), `resume_clears`, `clearance`
+(`detection_only`), and `clicks_count`. Hosted decoys are detection only:
+clearance cookies are host-only to the protected site, so a decoy hit never
+revokes an edge clearance. A paused, expired, or limit-reached decoy returns 404
+and records no detection. Pausing leaves both limits alone. Resuming clears the
+limits named in `resume_clears`: `expires_at` for an expired decoy and
+`click_limit` for a limit-reached decoy. `click_limit` counts every non-test
+record, including owner visits. Its live decision uses a count cache that
+refreshes about every 10 seconds, so a busy decoy can record a few extra hits
+before it stops. Deleting a decoy keeps its detections in history with
+`decoy_id: null`.
+
+Decoy detections store the kind (`access`, `test`, or `owner`), arrival source,
+claimed delivery ID, keyed IP hash, truncated user agent, method, path, host,
+and time. Raw IP addresses and query strings are not stored. A request with an
+admin Bearer token is an owner visit. A request with an admin Bearer token and
+`X-Klyro-Decoy-Test: 1` is a test trigger. Tests and owner visits are excluded
+from recorded accesses; tests are also excluded from the click limit. Use
+`GET /api/v1/admin/decoys/:id/detections` or `GET /api/v1/admin/decoy-detections`
+(filters `decoy_id`, `kind`, `page`, `page_size`) to read them.
+
+Custom domains are managed with `GET/POST /api/v1/admin/decoy-domains`. A new
+domain starts `pending` with `dns_records`: the A/CNAME record to the target
+(`KLYRO_DECOY_CUSTOM_DOMAIN_TARGET`, default the site hostname) and a TXT record
+named `_klyro.<domain>` with the domain `verification_token`.
+`POST /api/v1/admin/decoy-domains/:id/verify` with body
+`{"dns_record":"<token>"}` marks the domain verified; a missing or wrong value
+returns 400 and names the TXT record and token. This confirms the DNS ownership
+record; Klyro does not resolve DNS or issue certificates. Only verified domains
+can host decoys. Deleting a domain keeps its decoys, but they are no longer
+served until they are moved to another domain or shared hosting.
+
+Each decoy response has an `activity` object. Record counts use
+`count_basis: "retained_detection_records"`: `recorded_trap_accesses` (ordinary
+accesses only), `recorded_test_accesses`, and `recorded_owner_accesses`.
+Read-only fields (`exposure_status`, `trap_containing_responses`,
+`enforcement_status`, `confirmed_enforcement_outcomes`, `access_rate`) cannot be
+written. To measure delivery, create a property with
+`POST /api/v1/admin/properties`, assign the decoy to it with `property_id`, and
+create a server-side API key with `POST /api/v1/admin/api-keys` (`name`,
+`scopes: ["decoy-delivery:write"]`, `property_id`, optional `expires_in` days).
+The full `api_key` (`sk_live_...`) is returned once; Klyro stores only its hash
+and prefix. List keys without secrets at `GET /api/v1/admin/api-keys` and
+revoke one with `DELETE /api/v1/admin/api-keys/:id`.
+
+Send receipts to `POST /api/v1/decoy-deliveries` with
+`Authorization: Bearer sk_live_...`. A batch holds at most 100 events and
+checkpoints and 32 KiB:
+
+```json
+{"reporter_id":"origin-writer","coverage":["origin_responses_only","cache_serving_point"],
+ "events":[{"id":"<uuid>","decoy_id":1,"delivery_id":"<uuid>","occurred_at":"2026-12-26T07:00:00Z"}],
+ "checkpoints":[{"id":"<uuid>","offered":3,"dropped_overflow":0,"dropped_stale":0,"failed_flushes":0}]}
+```
+
+`delivery_id` defaults to the event `id`; place it in the trap link as
+`https://{short_code}.d.{base}/r/<delivery_id>/`. Retried event and checkpoint
+IDs add nothing for seven days. Decoys must be assigned to the key's property.
+Events must be in the 30 UTC event-day window (a next-day bucket is allowed);
+stale, foreign, and malformed batches are rejected as a whole. New receipt
+pairs are limited to 60 per property per minute and 10,000 per UTC day;
+checkpoints have a separate budget with the same limits. A quota rejection
+returns 429 and increments the property tally shown in activity. Receipts and
+checkpoints stay for 30 days; reads exclude older buckets.
+
+When at least one receipt exists for a decoy, `activity.exposure_status` is
+`measured_lower_bound` and `trap_containing_responses` is the retained receipt
+count, with `delivery_coverage`, `delivery_window_start`, `delivery_window_end`,
+`delivery_last_acknowledged_at`, `delivery_reporter_ids`, the today rejection
+tallies, and the property-level producer lower bounds (`delivery_producer_*`).
+Without receipts, exposure stays `unknown` with null counts. For measured
+decoys, `activity` also splits recent accesses over the last six days into
+`delivered_link_accesses` (with `late_delivered_link_accesses` as those more
+than an hour after the receipt), `unmatched_delivery_id_accesses` (unknown or
+replayed delivery ID), `host_probe_accesses` (`/robots.txt` or `/sitemap.xml` on
+the decoy host), and `unlinked_accesses`. Add decoy detection and delivery data
+to your privacy notice.
 
 ## Contributing and Community
 

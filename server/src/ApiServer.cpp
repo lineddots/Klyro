@@ -2,6 +2,7 @@
 
 #include "AgentIdentity.h"
 #include "Database.h"
+#include "Decoys.h"
 #include "EdgeSensor.h"
 
 #include <httplib.h>
@@ -602,7 +603,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& comparisonPage,
                    const std::string& botDetectionScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
-                   const std::string& telemetrySecret,
+                   const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
                    const httplib::Request& request, httplib::Response& response)
 {
     const std::string& path = request.path;
@@ -696,6 +697,15 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                                  {"handshakes", "/api/v1/admin/verified-agents/handshakes"},
                                  {"detections", "/api/v1/admin/verified-agents/detections"},
                                  {"keys", "/api/v1/admin/verified-agents/keys"}}},
+            {"decoys", {{"list", "/api/v1/admin/decoys"},
+                        {"create", "/api/v1/admin/decoys"},
+                        {"detections", "/api/v1/admin/decoy-detections"}}},
+            {"decoyDomains", {{"list", "/api/v1/admin/decoy-domains"},
+                              {"create", "/api/v1/admin/decoy-domains"},
+                              {"verify", "/api/v1/admin/decoy-domains/:id/verify"}}},
+            {"decoyDelivery", "/api/v1/decoy-deliveries"},
+            {"properties", "/api/v1/admin/properties"},
+            {"apiKeys", "/api/v1/admin/api-keys"},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
@@ -2875,6 +2885,170 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "POST" && path == "/api/v1/decoy-deliveries")
+    {
+        const Decoys::ApiResult result = Decoys::IngestDeliveries(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+
+    if (path.rfind("/api/v1/admin/decoy", 0) == 0 ||
+        path.rfind("/api/v1/admin/properties", 0) == 0 ||
+        path.rfind("/api/v1/admin/api-keys", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const auto send = [&](const Decoys::ApiResult& result)
+        {
+            Respond(response, result.status, result.body);
+        };
+        if (path == "/api/v1/admin/decoys" && method == "GET")
+        {
+            send(Decoys::List(db, request, decoyRuntime));
+            return;
+        }
+        if (path == "/api/v1/admin/decoys" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::Create(db, ReadBody(request), decoyRuntime);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_decoy", "decoys", result.body.value("id", 0LL),
+                      result.body.value("short_code", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoys/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoys/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t decoyId = 0;
+            if (slash == std::string::npos && Decoys::ParseId(rest, decoyId))
+            {
+                if (method == "GET")
+                {
+                    send(Decoys::Get(db, decoyId, decoyRuntime));
+                    return;
+                }
+                if (method == "PATCH")
+                {
+                    const Decoys::ApiResult result =
+                        Decoys::Update(db, decoyId, ReadBody(request), decoyRuntime);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "update_decoy", "decoys", decoyId, "");
+                    send(result);
+                    return;
+                }
+                if (method == "DELETE")
+                {
+                    const Decoys::ApiResult result = Decoys::Delete(db, decoyId);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "delete_decoy", "decoys", decoyId, "");
+                    send(result);
+                    return;
+                }
+            }
+            else if (slash != std::string::npos &&
+                     rest.substr(slash) == "/detections" && method == "GET" &&
+                     Decoys::ParseId(rest.substr(0, slash), decoyId))
+            {
+                send(Decoys::ListDetections(db, request, true, decoyId));
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/decoy-detections" && method == "GET")
+        {
+            send(Decoys::ListDetections(db, request, false, 0));
+            return;
+        }
+        if (path == "/api/v1/admin/decoy-domains" && method == "GET")
+        {
+            send(Decoys::ListDomains(db, request, decoyRuntime));
+            return;
+        }
+        if (path == "/api/v1/admin/decoy-domains" && method == "POST")
+        {
+            const Decoys::ApiResult result =
+                Decoys::CreateDomain(db, ReadBody(request), decoyRuntime);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_decoy_domain", "decoy_domains",
+                      result.body.value("id", 0LL), result.body.value("domain", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoy-domains/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoy-domains/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t domainId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/verify" &&
+                method == "POST" && Decoys::ParseId(rest.substr(0, slash), domainId))
+            {
+                const Decoys::ApiResult result =
+                    Decoys::VerifyDomain(db, domainId, ReadBody(request), decoyRuntime);
+                if (result.status == 200)
+                    Audit(db, auth.id, "verify_decoy_domain", "decoy_domains", domainId, "");
+                send(result);
+                return;
+            }
+            if (slash == std::string::npos && method == "DELETE" &&
+                Decoys::ParseId(rest, domainId))
+            {
+                const Decoys::ApiResult result = Decoys::DeleteDomain(db, domainId);
+                if (result.status == 200)
+                    Audit(db, auth.id, "delete_decoy_domain", "decoy_domains", domainId, "");
+                send(result);
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/properties" && method == "GET")
+        {
+            send(Decoys::ListProperties(db, request));
+            return;
+        }
+        if (path == "/api/v1/admin/properties" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::CreateProperty(db, ReadBody(request));
+            if (result.status == 201)
+                Audit(db, auth.id, "create_property", "properties",
+                      result.body.value("id", 0LL), "");
+            send(result);
+            return;
+        }
+        if (path == "/api/v1/admin/api-keys" && method == "GET")
+        {
+            send(Decoys::ListApiKeys(db, request));
+            return;
+        }
+        if (path == "/api/v1/admin/api-keys" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::CreateApiKey(db, ReadBody(request));
+            if (result.status == 201)
+                Audit(db, auth.id, "create_api_key", "api_keys",
+                      result.body.value("id", 0LL), "decoy-delivery:write");
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/api-keys/", 0) == 0 && method == "DELETE")
+        {
+            std::int64_t keyId = 0;
+            if (Decoys::ParseId(path.substr(std::string("/api/v1/admin/api-keys/").size()),
+                                keyId))
+            {
+                const Decoys::ApiResult result = Decoys::RevokeApiKey(db, keyId);
+                if (result.status == 200)
+                    Audit(db, auth.id, "revoke_api_key", "api_keys", keyId, "");
+                send(result);
+                return;
+            }
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/reports")
     {
         AuthUser auth;
@@ -3012,18 +3186,22 @@ int RunApiServer(const std::string& host, int port,
     {
         AgentIdentity::RunTrustWorker(database, databaseMutex, trustWorkerStop);
     });
+    const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
         try
         {
-            if (EdgeSensor::Observe(database, request, response,
-                                    EdgeIpHash(deviceIdHmacSecret, ClientAddress(request)),
+            const std::string ipHash =
+                EdgeIpHash(deviceIdHmacSecret, ClientAddress(request));
+            if (Decoys::Serve(database, request, response, ipHash, decoyRuntime))
+                return;
+            if (EdgeSensor::Observe(database, request, response, ipHash,
                                     publicBaseUrl, telemetrySecret))
                 return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
                           botDetectionScript, publicBaseUrl, deviceIdHmacSecret,
-                          telemetrySecret, request, response);
+                          telemetrySecret, decoyRuntime, request, response);
         }
         catch (const std::exception& exception)
         {

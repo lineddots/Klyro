@@ -17,6 +17,7 @@ add_executable(klyro-backend
     src/ApiServer.cpp
     src/AgentIdentity.cpp
     src/Database.cpp
+    src/Decoys.cpp
     src/EdgeSensor.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)

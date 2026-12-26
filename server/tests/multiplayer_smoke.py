@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -43,6 +44,25 @@ def raw_request(base, path, method="GET", body=None, headers=None):
             return response.status, response.read().decode(), response.headers
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode(), error.headers
+
+
+def http_raw(port, method, path, headers=None, body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for key, value in (headers or {}).items():
+        connection.putheader(key, value)
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode()
+        connection.putheader("Content-Type", "application/json")
+        connection.putheader("Content-Length", str(len(payload)))
+    connection.endheaders(payload)
+    response = connection.getresponse()
+    text = response.read().decode()
+    response_headers = {key.lower(): value for key, value in response.getheaders()}
+    status_code = response.status
+    connection.close()
+    return status_code, text, response_headers
 
 
 def b64url(data):
@@ -894,6 +914,504 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert bing_forged, payload
         assert bing_forged[0]["proofMethod"] == "", bing_forged[0]
         assert bing_forged[0]["score"] >= 85, bing_forged[0]
+
+        # Decoy links (honeypots): hosting, actions, limits, measurement.
+        status, payload = request(base, "/api/v1/admin/decoys")
+        assert status == 401, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoys", token=tokens[1])
+        assert status == 403, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-domains", token=tokens[1])
+        assert status == 403, (status, payload)
+        status, payload = request(base, "/api/v1")
+        assert payload["decoys"]["list"] == "/api/v1/admin/decoys", payload
+        assert payload["decoyDelivery"] == "/api/v1/decoy-deliveries", payload
+
+        status, payload = request(base, "/api/v1/admin/properties", "POST", {"name": "Main site"}, tokens[1])
+        assert status == 403, (status, payload)
+        status, prop = request(base, "/api/v1/admin/properties", "POST", {"name": "Main site"}, tokens[0])
+        assert status == 201 and prop["name"] == "Main site", (status, prop)
+        property_id = prop["id"]
+        status, payload = request(base, "/api/v1/admin/properties", token=tokens[0])
+        assert status == 200 and payload["total"] == 1 and payload["items"][0]["id"] == property_id, payload
+
+        # Custom domains: create, pending, verify, delete.
+        status, payload = request(base, "/api/v1/admin/decoy-domains", "POST",
+                                  {"domain": "decoy.klyro.test"}, tokens[0])
+        assert status == 201, (status, payload)
+        domain = payload
+        assert domain["domain"] == "decoy.klyro.test" and domain["verified"] is False and domain["status"] == "pending", domain
+        records = {record["type"]: record for record in domain["dns_records"]}
+        assert records["CNAME"]["value"] == "klyro.test", domain["dns_records"]
+        assert records["TXT"]["name"] == "_klyro.decoy.klyro.test", domain["dns_records"]
+        assert records["TXT"]["value"] == domain["verification_token"], domain["dns_records"]
+        status, payload = request(base, "/api/v1/admin/decoy-domains", "POST",
+                                  {"domain": "decoy.klyro.test"}, tokens[0])
+        assert status == 409, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-domains", "POST",
+                                  {"domain": "klyro.test"}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-domains", "POST",
+                                  {"domain": "https://bad.example/x"}, tokens[0])
+        assert status == 400, (status, payload)
+        status, pending = request(base, "/api/v1/admin/decoy-domains", "POST",
+                                  {"domain": "pending.klyro.test", "record_type": "A"}, tokens[0])
+        assert status == 201 and pending["record_type"] == "A" and pending["dns_records"][0]["type"] == "A", (status, pending)
+        status, payload = request(base, f"/api/v1/admin/decoy-domains/{pending['id']}/verify", "POST", {}, tokens[1])
+        assert status == 403, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoy-domains/{domain['id']}/verify", "POST", {}, tokens[0])
+        assert status == 400 and "_klyro.decoy.klyro.test" in payload["error"] and domain["verification_token"] in payload["error"], (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoy-domains/{domain['id']}/verify", "POST",
+                                  {"dns_record": "wrong-token"}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoy-domains/{domain['id']}/verify", "POST",
+                                  {"dns_record": domain["verification_token"]}, tokens[0])
+        assert status == 200 and payload["verified"] is True and payload["status"] == "verified" and payload["verified_at"], (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-domains", token=tokens[0])
+        assert status == 200 and payload["total"] == 2, payload
+
+        # Create validation and the first shared decoy.
+        status, payload = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Read only test", "path": "/x", "activity": {"recorded_trap_accesses": 5},
+        }, tokens[0])
+        assert status == 400, (status, payload)
+        for bad_body in (
+            {"name": "Bad action", "path": "/x", "trigger_action": "drop"},
+            {"name": "Bad path", "path": "admin/backup.zip"},
+            {"name": "Bad type", "path": "/x", "decoy_type": "endpoint"},
+            {"name": "Bad limit", "path": "/x", "click_limit": 0},
+            {"name": "Bad limit", "path": "/x", "click_limit": 1000001},
+            {"name": "Bad expiry", "path": "/x", "expires_at": "2020-01-01T00:00:00Z"},
+            {"name": "Bad poison", "path": "/x", "poison_content": "{not json"},
+            {"name": "Bad redirect", "path": "/x", "redirect_url": "javascript:alert(1)"},
+            {"name": "", "path": "/x"},
+            {"name": "No path"},
+            {"name": "Bad domain", "path": "/x", "custom_domain_id": pending["id"]},
+        ):
+            status, payload = request(base, "/api/v1/admin/decoys", "POST", bad_body, tokens[0])
+            assert status == 400, (bad_body, status, payload)
+        status, main_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Admin Backup Trap",
+            "path": "/admin/backup.zip",
+            "trigger_action": "log",
+            "description": "Placed in robots.txt to catch bots.",
+            "property_id": property_id,
+        }, tokens[0])
+        assert status == 201, (status, main_decoy)
+        main_id = main_decoy["id"]
+        main_code = main_decoy["short_code"]
+        assert len(main_code) == 8 and main_code == main_code.lower(), main_decoy
+        assert main_decoy["hosting"] == "shared" and main_decoy["custom_domain"] is None, main_decoy
+        assert main_decoy["url"] == f"https://{main_code}.d.klyro.test/admin/backup.zip", main_decoy
+        assert main_decoy["state"] == "live" and main_decoy["is_active"] is True, main_decoy
+        assert main_decoy["resume_clears"] == [] and main_decoy["clearance"] == "detection_only", main_decoy
+        assert main_decoy["clicks_count"] == 0 and main_decoy["activity"]["access_counts_status"] == "unavailable", main_decoy
+        assert main_decoy["activity"]["recorded_trap_accesses"] is None, main_decoy
+        assert main_decoy["property_id"] == property_id, main_decoy
+
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", token=tokens[0])
+        assert status == 200, (status, payload)
+        activity = payload["activity"]
+        assert activity["access_counts_status"] == "available", activity
+        assert activity["recorded_trap_accesses"] == 0 and activity["recorded_test_accesses"] == 0 and activity["recorded_owner_accesses"] == 0, activity
+        assert activity["exposure_status"] == "unknown" and activity["trap_containing_responses"] is None, activity
+        assert activity["count_basis"] == "retained_detection_records", activity
+        assert activity["enforcement_status"] == "not_attributed" and activity["access_rate"] is None, activity
+        assert activity["confirmed_enforcement_outcomes"] is None, activity
+        assert "unlinked_accesses" not in activity, activity
+
+        main_host = f"{main_code}.d.klyro.test"
+        decoy_headers = {"Host": main_host, "User-Agent": "smoke-decoy-scanner/1.0"}
+
+        # A shared-domain decoy answers on any path under its subdomain.
+        status, body, _ = raw_request(base, "/admin/backup.zip", headers=decoy_headers)
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, body, _ = raw_request(base, "/anything/else?token=secret", headers=decoy_headers)
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, body, _ = raw_request(base, "/robots.txt", headers=decoy_headers)
+        assert status == 200, (status, body)
+        status, body, _ = raw_request(base, "/not-listed", headers={
+            "Host": "ffffffff.d.klyro.test", "User-Agent": "smoke-decoy-scanner/1.0",
+        })
+        assert status == 404, (status, body)
+        status, body, _ = raw_request(base, "/", headers={"Host": "ffffffff.d.klyro.test"})
+        assert status == 404 and "Klyro |" not in body, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", token=tokens[0])
+        assert payload["clicks_count"] == 3, payload
+        assert payload["activity"]["recorded_trap_accesses"] == 3, payload["activity"]
+        assert payload["activity"]["exposure_status"] == "unknown", payload["activity"]
+        status, detections = request(base, f"/api/v1/admin/decoys/{main_id}/detections", token=tokens[0])
+        assert status == 200 and detections["total"] == 3, detections
+        assert [item["arrival"] for item in detections["items"]] == ["host_probe", "unlinked", "unlinked"], detections["items"]
+        for item in detections["items"]:
+            assert item["kind"] == "access" and item["decoy_id"] == main_id, item
+            assert item["decoy_name"] == "Admin Backup Trap" and item["host"] == main_host, item
+            assert item["ip_hash"] and "ip" not in item, item
+            assert item["user_agent"] == "smoke-decoy-scanner/1.0", item
+            assert "token=secret" not in item["path"], item
+        assert detections["items"][1]["path"] == "/anything/else", detections["items"][1]
+
+        # Tests need admin auth. Owner visits count toward clicks_count; tests do not.
+        status, body, _ = raw_request(base, "/admin/backup.zip", headers={
+            **decoy_headers, "Authorization": "Bearer " + tokens[0], "X-Klyro-Decoy-Test": "1",
+        })
+        assert status == 200, (status, body)
+        status, body, _ = raw_request(base, "/admin/backup.zip", headers={
+            **decoy_headers, "Authorization": "Bearer " + tokens[0],
+        })
+        assert status == 200, (status, body)
+        status, body, _ = raw_request(base, "/admin/backup.zip", headers={
+            **decoy_headers, "X-Klyro-Decoy-Test": "1",
+        })
+        assert status == 200, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", token=tokens[0])
+        activity = payload["activity"]
+        assert activity["recorded_trap_accesses"] == 4, activity
+        assert activity["recorded_test_accesses"] == 1 and activity["recorded_owner_accesses"] == 1, activity
+        assert payload["clicks_count"] == 5, payload
+        status, detections = request(base, f"/api/v1/admin/decoys/{main_id}/detections?kind=test", token=tokens[0])
+        assert status == 200 and detections["total"] == 1 and detections["items"][0]["kind"] == "test", detections
+        status, detections = request(base, f"/api/v1/admin/decoys/{main_id}/detections?kind=owner", token=tokens[0])
+        assert status == 200 and detections["total"] == 1 and detections["items"][0]["kind"] == "owner", detections
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}/detections?kind=bad", token=tokens[0])
+        assert status == 400, (status, payload)
+
+        # Trigger actions: block, poison, redirect (with and without a target).
+        status, block_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Block Trap", "path": "/admin.php", "trigger_action": "block",
+        }, tokens[0])
+        assert status == 201, (status, block_decoy)
+        status, body, _ = raw_request(base, "/admin.php", headers={
+            "Host": f"{block_decoy['short_code']}.d.klyro.test", "User-Agent": "smoke-decoy-scanner/1.0",
+        })
+        assert status == 403 and json.loads(body) == {"error": "access forbidden"}, (status, body)
+
+        poison_body = {"users": [{"email": "admin@fake.com", "password": "honeypot123"}]}
+        status, poison_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Poison Trap", "path": "/api/admin/users", "trigger_action": "poison",
+            "poison_content": poison_body,
+        }, tokens[0])
+        assert status == 201 and poison_decoy["poison_content"] == poison_body, (status, poison_decoy)
+        status, body, _ = raw_request(base, "/api/admin/users", headers={
+            "Host": f"{poison_decoy['short_code']}.d.klyro.test",
+        })
+        assert status == 200 and json.loads(body) == poison_body, (status, body)
+        status, generic_poison = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Generic Poison", "path": "/api/debug", "trigger_action": "poison",
+        }, tokens[0])
+        assert status == 201, (status, generic_poison)
+        status, body, _ = raw_request(base, "/api/debug", headers={
+            "Host": f"{generic_poison['short_code']}.d.klyro.test",
+        })
+        generic = json.loads(body)
+        assert status == 200 and generic["status"] == "success" and generic["data"] == [], (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{generic_poison['id']}", "PATCH",
+                                  {"poison_content": '{"status":"success","data":[{"id":1}]}'}, tokens[0])
+        assert status == 200 and payload["poison_content"] == {"status": "success", "data": [{"id": 1}]}, (status, payload)
+
+        status, redirect_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Redirect Trap", "path": "/legal", "trigger_action": "redirect",
+            "redirect_url": "https://example.com/legal",
+        }, tokens[0])
+        assert status == 201, (status, redirect_decoy)
+        status, body, headers_out = http_raw(port, "GET", "/anything", headers={
+            "Host": f"{redirect_decoy['short_code']}.d.klyro.test", "User-Agent": "smoke-decoy-scanner/1.0",
+        })
+        assert status == 302 and headers_out.get("location") == "https://example.com/legal", (status, headers_out)
+        status, redirect_empty = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Redirect Empty", "path": "/notice", "trigger_action": "redirect",
+        }, tokens[0])
+        assert status == 201, (status, redirect_empty)
+        status, body, _ = raw_request(base, "/notice", headers={
+            "Host": f"{redirect_empty['short_code']}.d.klyro.test",
+        })
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+
+        # Custom-domain decoys serve only on the verified domain at their exact path.
+        status, custom_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Custom DB Trap", "path": "/backup/database.sql",
+            "custom_domain_id": domain["id"], "description": "Custom domain trap",
+        }, tokens[0])
+        assert status == 201, (status, custom_decoy)
+        custom_id = custom_decoy["id"]
+        assert custom_decoy["hosting"] == "custom" and custom_decoy["custom_domain"] == "decoy.klyro.test", custom_decoy
+        assert custom_decoy["url"] == "https://decoy.klyro.test/backup/database.sql", custom_decoy
+        status, payload = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Duplicate custom", "path": "/backup/database.sql", "custom_domain_id": domain["id"],
+        }, tokens[0])
+        assert status == 400, (status, payload)
+        status, body, _ = raw_request(base, "/backup/database.sql", headers={
+            "Host": "decoy.klyro.test", "User-Agent": "smoke-decoy-scanner/1.0",
+        })
+        assert status == 200 and json.loads(body) == {"status": "ok"}, (status, body)
+        status, body, _ = raw_request(base, "/other/path", headers={"Host": "decoy.klyro.test"})
+        assert status == 404, (status, body)
+        status, body, _ = raw_request(base, "/", headers={"Host": "decoy.klyro.test"})
+        assert status == 404 and "Klyro |" not in body, (status, body)
+        status, detections = request(base, f"/api/v1/admin/decoys/{custom_id}/detections", token=tokens[0])
+        assert detections["total"] == 1 and detections["items"][0]["host"] == "decoy.klyro.test", detections
+        assert detections["items"][0]["path"] == "/backup/database.sql", detections
+        status, payload = request(base, f"/api/v1/admin/decoy-domains/{domain['id']}", "DELETE", token=tokens[0])
+        assert status == 200 and payload["deleted"] is True, (status, payload)
+        status, body, _ = raw_request(base, "/backup/database.sql", headers={"Host": "decoy.klyro.test"})
+        assert status == 404, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{custom_id}", token=tokens[0])
+        assert status == 200 and payload["hosting"] == "custom", (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoys/{custom_id}", "PATCH",
+                                  {"custom_domain_id": None}, tokens[0])
+        assert status == 200 and payload["hosting"] == "shared" and payload["custom_domain"] is None, (status, payload)
+        status, body, _ = raw_request(base, "/backup/database.sql", headers={
+            "Host": f"{payload['short_code']}.d.klyro.test",
+        })
+        assert status == 200, (status, body)
+
+        # Pause and resume; pause leaves limits alone.
+        status, pause_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Pause Trap", "path": "/pause-trap", "description": "pause test",
+        }, tokens[0])
+        assert status == 201, (status, pause_decoy)
+        pause_host = f"{pause_decoy['short_code']}.d.klyro.test"
+        status, payload = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}", "PATCH",
+                                  {"is_active": False}, tokens[1])
+        assert status == 403, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}", "PATCH",
+                                  {"is_active": False}, tokens[0])
+        assert status == 200 and payload["state"] == "paused" and payload["is_active"] is False, (status, payload)
+        status, body, _ = raw_request(base, "/pause-trap", headers={"Host": pause_host})
+        assert status == 404, (status, body)
+        status, detections = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}/detections", token=tokens[0])
+        assert detections["total"] == 0, detections
+        status, payload = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}", "PATCH",
+                                  {"is_active": True}, tokens[0])
+        assert status == 200 and payload["state"] == "live" and payload["resume_clears"] == [], (status, payload)
+        status, body, _ = raw_request(base, "/pause-trap", headers={"Host": pause_host})
+        assert status == 200, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}", "PATCH",
+                                  {"recorded_trap_accesses": 99}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoys/{pause_decoy['id']}", "PATCH",
+                                  {"unknown_field": 1}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoys/999999", token=tokens[0])
+        assert status == 404, (status, payload)
+
+        # Click limit: the counted value refreshes about every 10 seconds.
+        status, limit_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Limit Trap", "path": "/limit-trap", "click_limit": 2,
+        }, tokens[0])
+        assert status == 201 and limit_decoy["click_limit"] == 2, (status, limit_decoy)
+        limit_host = f"{limit_decoy['short_code']}.d.klyro.test"
+        for _ in range(2):
+            status, body, _ = raw_request(base, "/limit-trap", headers={"Host": limit_host})
+            assert status == 200, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{limit_decoy['id']}", token=tokens[0])
+        assert payload["state"] == "click_limit_reached" and payload["clicks_count"] == 2, payload
+        assert payload["is_active"] is False and payload["resume_clears"] == ["click_limit"], payload
+        # The live trap stops after its cached click count refreshes.
+        time.sleep(10.6)
+        status, body, _ = raw_request(base, "/limit-trap", headers={"Host": limit_host})
+        assert status == 404, (status, body)
+        status, detections = request(base, f"/api/v1/admin/decoys/{limit_decoy['id']}/detections", token=tokens[0])
+        assert detections["total"] == 2, detections
+        status, payload = request(base, f"/api/v1/admin/decoys/{limit_decoy['id']}", "PATCH",
+                                  {"is_active": True}, tokens[0])
+        assert status == 200 and payload["state"] == "live" and payload["click_limit"] is None, (status, payload)
+        assert payload["resume_clears"] == [], payload
+        status, body, _ = raw_request(base, "/limit-trap", headers={"Host": limit_host})
+        assert status == 200, (status, body)
+
+        # Expiry: the trap stops at the timestamp, and resume clears it.
+        expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+        status, expiry_decoy = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Expiry Trap", "path": "/expiry-trap", "expires_at": expiry,
+        }, tokens[0])
+        assert status == 201 and expiry_decoy["state"] == "live", (status, expiry_decoy)
+        expiry_host = f"{expiry_decoy['short_code']}.d.klyro.test"
+        time.sleep(2.4)
+        status, payload = request(base, f"/api/v1/admin/decoys/{expiry_decoy['id']}", token=tokens[0])
+        assert payload["state"] == "expired" and payload["resume_clears"] == ["expires_at"], payload
+        status, body, _ = raw_request(base, "/expiry-trap", headers={"Host": expiry_host})
+        assert status == 404, (status, body)
+        status, detections = request(base, f"/api/v1/admin/decoys/{expiry_decoy['id']}/detections", token=tokens[0])
+        assert detections["total"] == 0, detections
+        status, payload = request(base, f"/api/v1/admin/decoys/{expiry_decoy['id']}", "PATCH",
+                                  {"is_active": True}, tokens[0])
+        assert status == 200 and payload["state"] == "live" and payload["expires_at"] is None, (status, payload)
+        status, body, _ = raw_request(base, "/expiry-trap", headers={"Host": expiry_host})
+        assert status == 200, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{expiry_decoy['id']}", "PATCH",
+                                  {"expires_at": "2021-01-01"}, tokens[0])
+        assert status == 400, (status, payload)
+
+        # Delivery measurement: API keys, authenticated receipts, producer checkpoints.
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {"events": [], "checkpoints": []})
+        assert status == 401, (status, payload)
+        status, payload = request(base, "/api/v1/admin/api-keys", "POST",
+                                  {"name": "Bad key", "scopes": ["detections:read"], "property_id": property_id}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/admin/api-keys", "POST",
+                                  {"name": "Bad key", "scopes": ["decoy-delivery:write"]}, tokens[0])
+        assert status == 400, (status, payload)
+        status, key_created = request(base, "/api/v1/admin/api-keys", "POST",
+                                      {"name": "Origin writer", "scopes": ["decoy-delivery:write"],
+                                       "property_id": property_id, "expires_in": 30}, tokens[0])
+        assert status == 201, (status, key_created)
+        delivery_key = key_created["api_key"]
+        assert delivery_key.startswith("sk_live_") and key_created["key_prefix"] == delivery_key[:16], key_created
+        assert key_created["scopes"] == ["decoy-delivery:write"] and key_created["expires_at"], key_created
+        status, payload = request(base, "/api/v1/admin/api-keys", token=tokens[0])
+        listed_key = next(item for item in payload["items"] if item["id"] == key_created["id"])
+        assert "api_key" not in listed_key and listed_key["key_prefix"] == key_created["key_prefix"], listed_key
+        assert listed_key["revoked_at"] is None, listed_key
+
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "origin-writer-1",
+            "coverage": ["origin_responses_only", "cache_serving_point"],
+            "events": [
+                {"id": "evt-smoke-0001", "decoy_id": main_id, "delivery_id": "dlv-smoke-0001", "occurred_at": now_iso},
+                {"id": "evt-smoke-0002", "decoy_id": main_id, "delivery_id": "dlv-smoke-0002", "occurred_at": now_iso},
+            ],
+        }, token=delivery_key)
+        assert status == 200 and payload["events_accepted"] == 2 and payload["events_deduplicated"] == 0, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "origin-writer-1",
+            "events": [{"id": "evt-smoke-0001", "decoy_id": main_id, "delivery_id": "dlv-smoke-0001"}],
+        }, token=delivery_key)
+        assert status == 200 and payload["events_accepted"] == 0 and payload["events_deduplicated"] == 1, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "origin-writer-1",
+            "events": [{"id": "evt-smoke-0003", "decoy_id": main_id, "delivery_id": "dlv-smoke-0003"},
+                       {"id": "evt-smoke-0001", "decoy_id": main_id, "delivery_id": "dlv-smoke-0001"}],
+        }, token=delivery_key)
+        assert status == 200 and payload["events_accepted"] == 1 and payload["events_deduplicated"] == 1, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "origin-writer-2",
+            "checkpoints": [{"id": "chk-smoke-0001", "offered": 5, "dropped_overflow": 1,
+                             "dropped_stale": 2, "failed_flushes": 0}],
+        }, token=delivery_key)
+        assert status == 200 and payload["checkpoints_accepted"] == 1, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "reporter_id": "origin-writer-2",
+            "checkpoints": [{"id": "chk-smoke-0001", "offered": 5, "dropped_overflow": 1,
+                             "dropped_stale": 2, "failed_flushes": 0}],
+        }, token=delivery_key)
+        assert status == 200 and payload["checkpoints_accepted"] == 0 and payload["checkpoints_deduplicated"] == 1, (status, payload)
+
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {"events": []}, token=delivery_key)
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", "not-an-object", token=delivery_key)
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "events": [{"id": "evt-bad-0001", "decoy_id": main_id}], "padding": "x" * 40000,
+        }, token=delivery_key)
+        assert status == 413, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "events": [{"id": "evt-foreign-0001", "decoy_id": block_decoy["id"]}],
+        }, token=delivery_key)
+        assert status == 403, (status, payload)
+        old_day = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 40 * 86400))
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {
+            "events": [{"id": "evt-stale-0001", "decoy_id": main_id, "occurred_at": old_day}],
+        }, token=delivery_key)
+        assert status == 400 and "stale" in payload["error"], (status, payload)
+        too_many = [{"id": f"evt-bulk-{index:04d}", "decoy_id": main_id} for index in range(101)]
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST", {"events": too_many}, token=delivery_key)
+        assert status == 400 and "100" in payload["error"], (status, payload)
+        quota_events = [{"id": f"evt-quota-{index:04d}", "decoy_id": main_id} for index in range(60)]
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST",
+                                  {"reporter_id": "origin-writer-1", "events": quota_events}, token=delivery_key)
+        assert status == 429, (status, payload)
+
+        # Access breakdown by how arrivals reached the decoy.
+        status, body, _ = raw_request(base, "/r/dlv-smoke-0001/", headers=decoy_headers)
+        assert status == 200, (status, body)
+        status, body, _ = raw_request(base, "/r/dlv-unknown-0009/", headers=decoy_headers)
+        assert status == 200, (status, body)
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", token=tokens[0])
+        activity = payload["activity"]
+        assert activity["exposure_status"] == "measured_lower_bound", activity
+        assert activity["trap_containing_responses"] == 3, activity
+        assert activity["recorded_trap_accesses"] == 6, activity
+        assert activity["delivery_reporter_ids"] == ["origin-writer-1", "origin-writer-2"], activity
+        assert activity["delivery_coverage"] == ["origin_responses_only", "cache_serving_point"], activity
+        assert activity["delivery_window_start"].endswith("T00:00:00Z") and activity["delivery_window_end"].endswith("T00:00:00Z"), activity
+        assert activity["delivery_last_acknowledged_at"], activity
+        assert activity["delivery_property_rejected_attempts_utc_day"] == 1, activity
+        assert activity["delivery_producer_rejected_attempts_utc_day"] == 0, activity
+        assert activity["delivery_producer_offered_lower_bound"] == 5, activity
+        assert activity["delivery_producer_dropped_overflow_lower_bound"] == 1, activity
+        assert activity["delivery_producer_dropped_stale_lower_bound"] == 2, activity
+        assert activity["delivery_producer_failed_flushes_lower_bound"] == 0, activity
+        assert activity["delivery_producer_last_reported_at"], activity
+        assert activity["delivered_link_accesses"] == 1 and activity["late_delivered_link_accesses"] == 0, activity
+        assert activity["unmatched_delivery_id_accesses"] == 1 and activity["host_probe_accesses"] == 1, activity
+        assert activity["unlinked_accesses"] == 3, activity
+        assert activity["access_breakdown_window_start"], activity
+        assert activity["confirmed_enforcement_outcomes"] is None and activity["access_rate"] is None, activity
+
+        # List filters, sorting, pagination, and short-code search.
+        status, listed = request(base, "/api/v1/admin/decoys?page=1&page_size=2&sort=created", token=tokens[0])
+        assert status == 200 and len(listed["items"]) == 2 and listed["total"] >= 10 and listed["has_more"] is True, listed
+        status, listed2 = request(base, "/api/v1/admin/decoys?page=2&page_size=2&sort=created", token=tokens[0])
+        assert status == 200 and [item["id"] for item in listed2["items"]] != [item["id"] for item in listed["items"]], (listed, listed2)
+        status, listed = request(base, "/api/v1/admin/decoys?sort=accesses", token=tokens[0])
+        assert status == 200 and listed["items"][0]["id"] == main_id, listed["items"][0]
+        status, listed = request(base, f"/api/v1/admin/decoys?search={main_code}", token=tokens[0])
+        assert status == 200 and listed["total"] == 1 and listed["items"][0]["id"] == main_id, listed
+        status, paused_extra = request(base, "/api/v1/admin/decoys", "POST", {
+            "name": "Paused Trap", "path": "/paused", "is_active": False,
+        }, tokens[0])
+        assert status == 201 and paused_extra["state"] == "paused", (status, paused_extra)
+        status, listed = request(base, "/api/v1/admin/decoys?status=inactive", token=tokens[0])
+        assert any(item["id"] == paused_extra["id"] for item in listed["items"]), listed
+        assert all(item["state"] != "live" for item in listed["items"]), listed
+        status, listed = request(base, "/api/v1/admin/decoys?status=active", token=tokens[0])
+        assert all(item["state"] == "live" for item in listed["items"]), listed
+        assert not any(item["id"] == paused_extra["id"] for item in listed["items"]), listed
+        status, listed = request(base, "/api/v1/admin/decoys?sort=status", token=tokens[0])
+        states = [item["state"] for item in listed["items"]]
+        assert states[0] == "live" and "paused" in states, states
+        for bad_query in ("sort=bad", "status=bad", "page=0", "page_size=101", "page=x"):
+            status, payload = request(base, "/api/v1/admin/decoys?" + bad_query, token=tokens[0])
+            assert status == 400, (bad_query, status, payload)
+
+        # A revoked delivery key stops working.
+        status, revoked_key = request(base, "/api/v1/admin/api-keys", "POST",
+                                      {"name": "Temp writer", "scopes": ["decoy-delivery:write"],
+                                       "property_id": property_id}, tokens[0])
+        assert status == 201, (status, revoked_key)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST",
+                                  {"events": [{"id": "evt-temp-0001", "decoy_id": main_id}]},
+                                  token=revoked_key["api_key"])
+        assert status == 200, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/api-keys/{revoked_key['id']}", "DELETE", token=tokens[0])
+        assert status == 200 and payload["revoked"] is True, (status, payload)
+        status, payload = request(base, "/api/v1/decoy-deliveries", "POST",
+                                  {"events": [{"id": "evt-temp-0002", "decoy_id": main_id}]},
+                                  token=revoked_key["api_key"])
+        assert status == 401, (status, payload)
+
+        # Deleting a decoy keeps its detections in history without a decoy link.
+        status, before_delete = request(base, f"/api/v1/admin/decoys/{main_id}/detections?page_size=200", token=tokens[0])
+        main_detection_count = before_delete["total"]
+        assert main_detection_count == 8, before_delete
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", "DELETE", token=tokens[0])
+        assert status == 200 and payload["deleted"] is True, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}", token=tokens[0])
+        assert status == 404, (status, payload)
+        status, payload = request(base, f"/api/v1/admin/decoys/{main_id}/detections", token=tokens[0])
+        assert status == 404, (status, payload)
+        status, payload = request(base, "/api/v1/admin/decoy-detections", token=tokens[1])
+        assert status == 403, (status, payload)
+        status, history = request(base, "/api/v1/admin/decoy-detections?page_size=200", token=tokens[0])
+        assert status == 200 and history["total"] > main_detection_count, history
+        unlinked_history = [item for item in history["items"] if item["decoy_name"] == "Admin Backup Trap"]
+        assert len(unlinked_history) == main_detection_count, (len(unlinked_history), main_detection_count)
+        assert all(item["decoy_id"] is None for item in unlinked_history), unlinked_history[0]
+        status, filtered = request(base, f"/api/v1/admin/decoy-detections?decoy_id={pause_decoy['id']}", token=tokens[0])
+        assert status == 200 and filtered["total"] == 1, filtered
+        status, body, _ = raw_request(base, "/admin/backup.zip", headers=decoy_headers)
+        assert status == 404, (status, body)
 
         status, game = request(
             base, "/api/v1/games", "POST",
